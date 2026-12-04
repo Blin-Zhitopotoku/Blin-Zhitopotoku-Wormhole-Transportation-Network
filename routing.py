@@ -14,7 +14,7 @@ def _edge_index(indptr, targets, source, target):
             hi = mid
     return lo if lo < end and targets[lo] == target else -1
 
-def _improve_route(path, indptr, targets, means, variances, delay, lower, upper, blocked):
+def _improve_route(path, indptr, targets, means, variances, delay, lower, upper, blocked, poll=None):
     """Improve one/two-edge segments while preserving arrival and disjointness."""
     path = path.copy()
     length = len(path)
@@ -28,6 +28,8 @@ def _improve_route(path, indptr, targets, means, variances, delay, lower, upper,
         changed = False
         j = 0
         while j+2 < length:
+            if poll is not None:
+                poll()
             a, b, c = path[j], path[j+1], path[j+2]
             ab = _edge_index(indptr, targets, a, b)
             bc = _edge_index(indptr, targets, b, c)
@@ -68,7 +70,7 @@ def _improve_route(path, indptr, targets, means, variances, delay, lower, upper,
 
 def _construct(indptr, targets, means, variances, origins, delay, destination,
                jump_limit, lower, upper, blocked, successor, suffix_mean,
-               suffix_hops, attempts, seed):
+               suffix_hops, attempts, seed, poll=None):
     """Randomized benefit/cost walks; finish with a feasible shortest suffix."""
     rng = random.Random(seed)
     best_cost = float('inf')
@@ -88,6 +90,8 @@ def _construct(indptr, targets, means, variances, origins, delay, destination,
         urgency = 0.9 + 0.3 * rng.random()
         noise = 0.0 if attempt < len(origins) else 0.35
         while length <= jump_limit and cost < best_cost:
+            if poll is not None:
+                poll()
             visited[node] = True
             arrival = clock + suffix_mean[node]
             if lower <= arrival <= upper and length-1+suffix_hops[node] <= jump_limit:
@@ -144,3 +148,53 @@ def _construct(indptr, targets, means, variances, origins, delay, destination,
             path[length] = node
             length += 1
     return best_path[:best_length], best_cost
+
+
+def reconnect_segment(network, path, blocked, rng, poll):
+    """Propose cheaper reconnections of a short incumbent route segment.
+
+    A bounded beam preserves temporal alternatives. The caller checks exact
+    fleet feasibility and chronological penalties before accepting any move.
+    """
+    p = network.problem
+    if len(path) < 3:
+        return []
+    start = rng.randrange(len(path)-2)
+    end = min(len(path)-1, start + rng.randint(2, 6))
+    source, target = path[start], path[end]
+    edges = [network.edge(a, b) for a, b in zip(path[start:end], path[start+1:end+1])]
+    budget = sum(p.variances[e] for e in edges)
+    desired_mean = sum(p.means[e] for e in edges)
+    used = set(path[:start] + path[end+1:])
+    max_hops = min(7, end-start+1, p.jump_limit - (len(path)-1-(end-start)))
+    # Mismatch guides proposals; it is not a valid dominance/feasibility test.
+    scale = budget / max(abs(desired_mean), .001)
+    beam = [(source, [source], 0., 0.)]
+    candidates = []
+    for depth in range(max_hops):
+        pool = []
+        for node, segment, mean, cost in beam:
+            poll()
+            for offset, edge in enumerate(range(network.indptr[node], network.indptr[node+1])):
+                if offset % 256 == 0:
+                    poll()
+                nxt = p.targets[edge]
+                new_cost = cost + p.variances[edge]
+                if new_cost >= budget or nxt in used or nxt in segment:
+                    continue
+                if nxt != target and (blocked[nxt] or nxt == p.destination):
+                    continue
+                new_mean = mean + p.means[edge]
+                new_segment = segment + [nxt]
+                if nxt == target:
+                    candidates.append((new_cost + scale*abs(new_mean-desired_mean),
+                                       path[:start] + new_segment + path[end+1:]))
+                else:
+                    rank = (new_cost + scale*abs(new_mean-desired_mean)) * rng.uniform(1., 1.15)
+                    pool.append((rank, nxt, new_segment, new_mean, new_cost))
+        pool.sort(key=lambda item: item[0])
+        beam = [(node, segment, mean, cost) for _, node, segment, mean, cost in pool[:12]]
+        if not beam:
+            break
+    candidates.sort(key=lambda item: item[0])
+    return [candidate for _, candidate in candidates[:8]]

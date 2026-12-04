@@ -6,7 +6,7 @@ The solver finds routes for all 12 ships, synchronizes their expected arrivals w
 
 ## Install and run
 
-The solver uses only Python's standard library; no packages are required. With Python 3.11 or newer installed, run:
+The original multistart solver uses only Python's standard library. Warm-start optimization additionally requires the official evaluator's packages from `requirements-validation.txt`. With Python 3.11 or newer installed, run:
 
 ```powershell
 python wormhole_solver.py
@@ -21,7 +21,7 @@ uv venv --python 3.13
 
 On Linux/macOS, use `.venv/bin/python` in place of `.venv/Scripts/python.exe`.
 
-The default database is `database (1).npz`, resolved relative to the script. The solver writes these files into `results/`:
+The default database is `database (1).npz`, resolved relative to the script. New multistart runs write to `results-new/` by default; warm-start runs use `results-warm/`. The committed `results/` baseline is protected from overwrite. Output files are:
 
 | File | Contents |
 | --- | --- |
@@ -35,7 +35,7 @@ To search more candidates with a reproducible random seed:
 .venv/Scripts/python.exe wormhole_solver.py --restarts 30 --attempts 168 --seed 123 --output results-long
 ```
 
-The default is 8 restarts and 28 candidate walks per ship per restart. More search can improve the result but costs more time. Output is written only after finding a feasible solution; a failed search exits with an error. Each output folder is overwritten by a successful run, so use separate folders to compare runs. Nothing is submitted to ESA automatically.
+The default is 8 restarts and 28 candidate walks per ship per restart. More search can improve the result but costs more time. Output is written only after finding a feasible solution; a failed search exits with an error. Choose a fresh output folder for each new run. Existing output artifacts are rejected unless explicitly resuming a warm-start checkpoint. Nothing is submitted to ESA automatically.
 
 The included `results/` was generated with seed 42, 8 restarts and 28 attempts per ship. The original ESA evaluator independently accepted it and agreed with all four entries of the standalone evaluator's fitness vector:
 
@@ -48,7 +48,47 @@ The included `results/` was generated with seed 42, 8 restarts and 28 attempts p
 | Maximum jumps per ship | 299 (limit: 500) |
 | Recorded runtime | About 62 seconds on the development machine |
 
-All 10 tests passed, including the optional comparisons against ESA's evaluator. Both saved submission formats were also validated with third-party packages disabled (`python -S`).
+The automated tests include solver behavior, official evaluator comparisons, warm-start safety, interruption recovery and CLI resumption. Both saved submission formats were also validated with third-party packages disabled (`python -S`).
+
+## Continue optimizing an existing solution
+
+Install the validation dependencies, then load the existing feasible chromosome:
+
+```powershell
+uv pip install --python .venv/Scripts/python.exe -r requirements-validation.txt
+$env:MPLCONFIGDIR = Join-Path (Get-Location) '.matplotlib-cache'
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution results/solution.npy --max-runtime 600 --checkpoint-interval 30 --output results-warm
+```
+
+Warm-start reconstructs the loaded routes and retains their fleet as its incumbent. It first tries local route improvements within the arrival interval permitted by the other ships, then proposes randomized short segment reconnections with a bounded beam. It considers ships in descending variance order over repeated passes and checks the complete fleet before accepting a move. It does not invoke the original from-scratch constructor. On minimax plateaus it can improve secondary ship costs while keeping the primary objective unchanged.
+
+The loaded solution, every accepted candidate, and the final solution are checked with the supplied official ESA evaluator. An invalid or malformed input fails before creating a checkpoint or exporting a solution. Every exported incumbent is feasible and has an official objective no greater than the solution loaded for that invocation. The original input file and the repository's `results/` files are protected, including file aliases. To start from a previous NPY while keeping it intact, choose a different, fresh output directory.
+
+`--max-runtime` is the **optimization budget in seconds**; warm-start defaults to 60 seconds. Database loading, graph construction, initial ESA validation and final ESA validation/export are additional work. The official NetworkX graph is loaded once per invocation and can take substantial time and memory on this two-million-edge instance. Search uses cooperative deadline checks and may finish a short validation or filesystem operation after its deadline. A budget of zero validates and checkpoints the loaded solution without editing routes. The original multistart mode also accepts the limit and returns its best complete feasible fleet; if none has been found, it exits without a solution. `--restarts` and `--attempts` configure the original multistart mode only.
+
+## Checkpoints and interrupted runs
+
+Warm runs save `checkpoint.json`, `solution.npy`, `submission.json` and `report.json` before editing routes, on accepted improvements, at `--checkpoint-interval` seconds (default 30), and on normal completion. A checkpoint contains the best chromosome, random generator state, completed iteration count, cumulative search time, original baseline score, protected input path, and database/evaluator SHA-256 hashes. Reports include `initial_score`, the current invocation's `loaded_score`, `official_fitness`, `official_validated`, `iterations`, `elapsed_search_seconds` and `interrupted`.
+
+Resume the checkpoint with a fresh runtime budget:
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --resume results-warm/checkpoint.json --max-runtime 600
+```
+
+Resume defaults to the checkpoint's directory and restores its seed, random stream and iteration position; `--seed` does not reset a resumed run. Database/evaluator hash mismatches are rejected. Resuming an older checkpoint cannot overwrite a better existing exported solution; load that better NPY into a fresh output directory instead. Use the same Python, dependency and solver versions for reproducible trial sequences. `--initial-solution` and `--resume` are mutually exclusive: loading a NPY starts a new search stream, while a checkpoint continues the saved stream.
+
+Press **Ctrl+C during optimization** to stop, officially validate the best incumbent, and save it (exit code 130). After a hard termination, resume the last committed checkpoint. A partial proposal without an accepted incumbent is discarded and retried from its saved random state. Accepted incumbents are immediately checkpointed; a hard termination may lose work since the last completed checkpoint.
+
+Files are written through flushed temporary siblings and atomic replacement. `checkpoint.json` is committed first and is the authoritative recovery record: if termination occurs between the other exports, resume reconstructs them from that checkpoint. The four output files are not a single filesystem transaction. An OS lock prevents two optimizers from writing the same directory and is released automatically when a process dies; the small `.optimizer.lock` file can remain on disk. Resume can use a fresh `--output` directory if desired.
+
+The official evaluator dependencies are mandatory for warm-start; validation is never silently skipped. The standalone evaluator also reproduces float32 window subtraction, including nonrepresentable values such as 0.6. See `OPTIMIZATION_PLAN.md` for the original analysis, baseline and remaining search limitations. These heuristics cannot guarantee that a given runtime budget produces an improvement.
+
+The development verification run passed **35 automated tests** with the official dependencies installed. On the full database, an 8-second warm search followed by a 5-second checkpoint resume improved the baseline objective from **431.51475976628717** to **431.036939007754**. The original baseline hashes remained unchanged, and the original solver ran with packages disabled (`python -S`), reproducing its first-restart score **437.71054453827674**. The improved, independently ESA-validated result is retained in `results-warm-verified/`:
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --resume results-warm-verified/checkpoint.json --max-runtime 600
+```
 
 ## Algorithm
 
@@ -81,6 +121,6 @@ uv pip install --python .venv/Scripts/python.exe -r requirements-validation.txt
 .venv/Scripts/python.exe -m unittest discover -s tests -v
 ```
 
-`validate_official.py` loads the supplied `.py.txt` file, skips only its final global instantiation (which references a missing default database directory), and instantiates the original class with the local database. It compares all four fitness-vector entries. The original NetworkX evaluator needs substantially more memory than the sparse solver for the two-million-edge graph.
+`official_validation.py`, shared by warm-start and `validate_official.py`, loads the supplied `.py.txt` file and skips only its final global instantiation (which references a missing default database directory), and instantiates the original class with the local database. It compares all four fitness-vector entries. The original NetworkX evaluator needs substantially more memory than the sparse solver for the two-million-edge graph.
 
-Tests cover temporal compensation, directed-edge constraints, origins, chromosome encoding, jump limits, infeasible routes, malformed input, NPY compatibility and capped visit penalties. With validation dependencies installed, they also compare negative-time revisits, tied visits and the penalty cap against the original evaluator.
+Tests cover temporal compensation, directed-edge constraints, origins, chromosome encoding, jump limits, infeasible routes, malformed input, NPY compatibility, capped visit penalties, warm-start non-regression, periodic atomic checkpointing, concurrent writers, partial export failures, interruption recovery, random-state resumption, output protection and the CLI. With validation dependencies installed, they also compare negative-time revisits, tied visits and the penalty cap against the original evaluator.

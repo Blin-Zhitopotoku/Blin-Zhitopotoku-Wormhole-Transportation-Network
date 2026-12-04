@@ -134,14 +134,18 @@ class Network:
         edge = bisect.bisect_left(self.targets, target, lo, hi)
         return edge if edge < hi and self.targets[edge] == target else None
 
-    def suffixes(self, blocked):
+    def suffixes(self, blocked, poll=None):
         """Dijkstra on the reversed graph, weighted by positive variance."""
         p = self.problem
         distance = [math.inf] * (self.n_nodes + 1)
         successor = [-1] * (self.n_nodes + 1)
         distance[p.destination] = 0.
         heap = [(0., p.destination)]
+        popped = 0
         while heap:
+            popped += 1
+            if poll is not None and popped % 128 == 0:
+                poll()
             cost, target = heapq.heappop(heap)
             if cost != distance[target]:
                 continue
@@ -199,13 +203,24 @@ def evaluate(problem, chromosome, network=None):
     costs = [sum(f32(problem.variances[edge] * penalties[ship, jump])
                  for jump, edge in enumerate(edges)) for ship, edges in enumerate(edge_paths)]
     spread = f32(max(arrivals) - min(arrivals))
-    fitness = [max(costs)*10000, origin_errors, path_errors, f32(spread-problem.window)]
+    fitness = [max(costs)*10000, origin_errors, path_errors, f32(spread-f32(problem.window))]
     return {'fitness': fitness, 'feasible': origin_errors == path_errors == 0 and fitness[3] <= 0,
             'arrivals': arrivals, 'arrival_spread': spread, 'ship_variances': costs,
             'jumps': [len(path)-1 for path in paths], 'paths': paths}
 
 
-def solve(problem, restarts=8, attempts=28, seed=42, progress=print):
+def solve(problem, restarts=8, attempts=28, seed=42, progress=print, max_runtime=None):
+    deadline = None if max_runtime is None else time.perf_counter() + max_runtime
+    def poll():
+        if deadline is not None and time.perf_counter() >= deadline:
+            raise TimeoutError('Search runtime limit reached.')
+    try:
+        return _solve(problem, restarts, attempts, seed, progress, poll)
+    except TimeoutError:
+        raise RuntimeError('Runtime limit reached before a feasible fleet was found.') from None
+
+
+def _solve(problem, restarts, attempts, seed, progress, poll):
     network = Network(problem)
     rng = random.Random(seed)
     best = None
@@ -214,6 +229,10 @@ def solve(problem, restarts=8, attempts=28, seed=42, progress=print):
         raise ValueError('Window is too narrow for this solver\'s float32 safety margin.')
     initial_centre = (min(problem.delays)+max(problem.delays))/2
     for restart in range(restarts):
+        try:
+            poll()
+        except TimeoutError:
+            break
         centre = initial_centre + (0. if restart == 0 else rng.uniform(-.04, .04)*problem.window)
         lower, upper = centre-problem.window/2+margin, centre+problem.window/2-margin
         difficulty = [max(lower-d, d-upper) for d in problem.delays]
@@ -222,16 +241,21 @@ def solve(problem, restarts=8, attempts=28, seed=42, progress=print):
         blocked = [False] * (network.n_nodes+1)
         paths = [None] * problem.n_ships
         for ship in order:
-            successor, suffix_mean, suffix_hops = network.suffixes(blocked)
-            path, _ = _construct(network.indptr, network.targets, problem.means,
-                problem.variances, problem.origins[ship], problem.delays[ship],
-                problem.destination, problem.jump_limit, lower, upper, blocked,
-                successor, suffix_mean, suffix_hops, attempts, rng.randrange(2**31))
+            try:
+                poll()
+                successor, suffix_mean, suffix_hops = network.suffixes(blocked, poll=poll)
+                path, _ = _construct(network.indptr, network.targets, problem.means,
+                    problem.variances, problem.origins[ship], problem.delays[ship],
+                    problem.destination, problem.jump_limit, lower, upper, blocked,
+                    successor, suffix_mean, suffix_hops, attempts, rng.randrange(2**31), poll=poll)
+                if path:
+                    path = _improve_route(path, network.indptr, network.targets, problem.means,
+                                          problem.variances, problem.delays[ship], lower, upper, blocked, poll=poll)
+            except TimeoutError:
+                break
             if not path:
                 progress(f'Restart {restart+1}: no route found for ship {ship+1}; trying another construction.')
                 break
-            path = _improve_route(path, network.indptr, network.targets, problem.means,
-                                  problem.variances, problem.delays[ship], lower, upper, blocked)
             paths[ship] = path
             for node in path[:-1]:
                 blocked[node] = True
@@ -250,14 +274,34 @@ def solve(problem, restarts=8, attempts=28, seed=42, progress=print):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=Path(__file__).with_name('database (1).npz'))
-    parser.add_argument('--output', type=Path, default=Path('results'))
+    parser.add_argument('--output', type=Path, help='New output directory (default: results-new or results-warm).')
     parser.add_argument('--restarts', type=int, default=8)
     parser.add_argument('--attempts', type=int, default=28, help='Candidate walks per ship per restart.')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--validate', type=Path, help='Evaluate an existing .npy or submission JSON.')
+    parser.add_argument('--initial-solution', type=Path, help='Continue optimizing a feasible solution.npy.')
+    parser.add_argument('--resume', type=Path, help='Resume a warm-start checkpoint.json, including random state.')
+    parser.add_argument('--max-runtime', type=float, help='Optimization seconds; warm-start default: 60. Setup and final validation are extra.')
+    parser.add_argument('--checkpoint-interval', type=float, default=30., help='Seconds between warm-start checkpoints (default: 30).')
     args = parser.parse_args()
     if args.restarts < 1 or args.attempts < 1:
         parser.error('--restarts and --attempts must be positive.')
+    if args.max_runtime is not None and (not math.isfinite(args.max_runtime) or args.max_runtime < 0):
+        parser.error('--max-runtime must be finite and nonnegative.')
+    if not math.isfinite(args.checkpoint_interval) or args.checkpoint_interval <= 0:
+        parser.error('--checkpoint-interval must be finite and positive.')
+    if sum(bool(value) for value in (args.validate, args.initial_solution, args.resume)) > 1:
+        parser.error('--validate, --initial-solution and --resume are mutually exclusive.')
+    if args.initial_solution or args.resume:
+        from warm_start import run_warm_start
+        output = args.output or (args.resume.parent if args.resume else Path('results-warm'))
+        try:
+            report = run_warm_start(args.database, output, initial_solution=args.initial_solution,
+                                    resume=args.resume, max_runtime=60. if args.max_runtime is None else args.max_runtime,
+                                    checkpoint_interval=args.checkpoint_interval, seed=args.seed)
+        except (ValueError, RuntimeError, OSError) as exc:
+            parser.exit(1, f'{exc}\n')
+        return 130 if report['interrupted'] else 0
     start = time.perf_counter()
     problem = Problem.load(args.database)
     if args.validate:
@@ -272,7 +316,10 @@ def main():
         report = evaluate(problem, chromosome)
         print(json.dumps(report, indent=2))
         return 0 if report['feasible'] else 1
-    chromosome, report = solve(problem, args.restarts, args.attempts, args.seed)
+    from warm_start import check_output_directory
+    args.output = args.output or Path('results-new')
+    check_output_directory(args.output)
+    chromosome, report = solve(problem, args.restarts, args.attempts, args.seed, max_runtime=args.max_runtime)
     report.update(seed=args.seed, restarts=args.restarts, attempts_per_ship=args.attempts,
                   elapsed_seconds=time.perf_counter()-start)
     args.output.mkdir(parents=True, exist_ok=True)
