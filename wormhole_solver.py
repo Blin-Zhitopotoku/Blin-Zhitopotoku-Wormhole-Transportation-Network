@@ -280,6 +280,7 @@ def main():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--validate', type=Path, help='Evaluate an existing .npy or submission JSON.')
     parser.add_argument('--initial-solution', type=Path, help='Continue optimizing a feasible solution.npy.')
+    parser.add_argument('--ship-policy', choices=('bottleneck', 'round-robin'), help='Warm ship selection (new runs default to bottleneck; resume keeps saved policy).')
     parser.add_argument('--resume', type=Path, help='Resume a warm-start checkpoint.json, including random state.')
     parser.add_argument('--max-runtime', type=float, help='Optimization seconds; warm-start default: 60. Setup and final validation are extra.')
     parser.add_argument('--checkpoint-interval', type=float, default=30., help='Seconds between warm-start checkpoints (default: 30).')
@@ -298,7 +299,7 @@ def main():
         try:
             report = run_warm_start(args.database, output, initial_solution=args.initial_solution,
                                     resume=args.resume, max_runtime=60. if args.max_runtime is None else args.max_runtime,
-                                    checkpoint_interval=args.checkpoint_interval, seed=args.seed)
+                                    checkpoint_interval=args.checkpoint_interval, seed=args.seed, ship_policy=args.ship_policy)
         except (ValueError, RuntimeError, OSError) as exc:
             parser.exit(1, f'{exc}\n')
         return 130 if report['interrupted'] else 0

@@ -10,6 +10,7 @@ import random
 import time
 import uuid
 
+from bottlenecks import POLICIES, bottleneck_ships, empty_diagnostics, select_ship
 from npyio import read_npy, write_vector
 from official_validation import OfficialEvaluator, SOURCE
 from routing import _improve_route, reconnect_segment
@@ -113,7 +114,7 @@ def tuple_state(value):
 class WarmSearch:
     """The state changes only after a complete, officially verified trial."""
 
-    def __init__(self, problem, network, validator, chromosome, seed=42, state=None):
+    def __init__(self, problem, network, validator, chromosome, seed=42, state=None, policy=None):
         self.problem, self.network, self.validator = problem, network, validator
         report = self.checked_report(chromosome)
         self.loaded_score = report['fitness'][0]
@@ -128,6 +129,21 @@ class WarmSearch:
         rng = random.Random()
         rng.setstate(tuple_state(state['rng_state']))
         self.state, self.report = dict(state), report
+        # Legacy checkpoints retain their old trial sequence unless migration is
+        # explicitly requested. New searches use the bottleneck policy.
+        self.state['ship_policy'] = policy or state.get('ship_policy', 'round-robin' if 'report' in state else 'bottleneck')
+        if self.state['ship_policy'] not in POLICIES:
+            raise ValueError('Invalid checkpoint ship policy.')
+        self.state.setdefault('ship_selections', [0]*problem.n_ships)
+        self.state.setdefault('ship_acceptances', [0]*problem.n_ships)
+        self.state.setdefault('objective_ship_counts', [0]*problem.n_ships)
+        self.state.setdefault('diagnostics', empty_diagnostics())
+        for key in ('ship_selections', 'ship_acceptances', 'objective_ship_counts'):
+            values = self.state[key]
+            if len(values) != problem.n_ships or any(type(v) is not int or v < 0 for v in values):
+                raise ValueError(f'Invalid checkpoint {key}.')
+        if any(type(v) is not int or v < 0 for v in self.state['diagnostics'].values()):
+            raise ValueError('Invalid checkpoint diagnostics.')
 
     def checked_report(self, chromosome):
         report = evaluate(self.problem, chromosome, self.network)
@@ -146,8 +162,9 @@ class WarmSearch:
         rng = random.Random()
         rng.setstate(tuple_state(self.state['rng_state']))
         iteration = self.state['iterations']
-        order = sorted(range(p.n_ships), key=lambda i: -self.report['ship_variances'][i])
-        ship = order[iteration % p.n_ships]
+        selections = self.state['ship_selections'].copy()
+        policy = self.state['ship_policy']
+        ship = select_ship(self.report['ship_variances'], selections, iteration, policy)
         paths = self.report['paths']
         blocked = [False] * (p.n_nodes+1)
         for other, path in enumerate(paths):
@@ -158,20 +175,37 @@ class WarmSearch:
         lower = max(others)-p.window if others else -math.inf
         upper = min(others)+p.window if others else math.inf
         poll()
-        if iteration < p.n_ships:
+        polish = (iteration < p.n_ships if policy == 'round-robin'
+                  else selections[ship] % 32 == 0)
+        if polish:
             candidates = [_improve_route(paths[ship], self.network.indptr, p.targets,
                                         p.means, p.variances, p.delays[ship], lower, upper, blocked, poll=poll)]
         else:
             candidates = reconnect_segment(self.network, paths[ship], blocked, rng, poll)
+        counters = dict(self.state['diagnostics'])
+        counters['trials'] += 1
+        counters['generated'] += len(candidates)
         best_report, best_vector = self.report, self.state['chromosome']
         for candidate in candidates:
             poll()
             if candidate == paths[ship]:
+                counters['unchanged'] += 1
                 continue
             fleet = paths.copy()
             fleet[ship] = candidate
             vector = p.encode(fleet)
             report = evaluate(p, vector, self.network)
+            counters['evaluated'] += 1
+            individual_gain = report['ship_variances'][ship] < self.report['ship_variances'][ship]
+            if report['fitness'][1] or report['fitness'][2]:
+                counters['path_rejected'] += 1
+            elif report['fitness'][3] > 0:
+                counters['arrival_rejected'] += 1
+                counters['individual_improvements_arrival_rejected'] += int(individual_gain)
+            elif report['feasible']:
+                counters['individual_improvements_without_global_gain'] += int(
+                    individual_gain and report['fitness'][0] >= self.report['fitness'][0])
+                counters['feasible_primary_candidates'] += int(report['fitness'][0] < self.report['fitness'][0])
             if not report['feasible'] or self.rank(report) >= self.rank(best_report):
                 continue
             best_report, best_vector = report, vector
@@ -179,16 +213,37 @@ class WarmSearch:
             best_report = self.checked_report(best_vector)
             if best_report['fitness'][0] > self.loaded_score or self.rank(best_report) >= self.rank(self.report):
                 best_report, best_vector = self.report, self.state['chromosome']
-        # If a deadline or Ctrl+C interrupted this trial, these assignments were
-        # not reached. Checkpoints keep the previous vector AND random state.
+        accepted = best_vector is not self.state['chromosome']
+        counters['accepted'] += int(accepted)
+        counters['accepted_primary'] += int(accepted and best_report['fitness'][0] < self.report['fitness'][0])
+        counters['accepted_plateau'] += int(accepted and best_report['fitness'][0] == self.report['fitness'][0])
+        counters['rejected'] = counters['generated']-counters['accepted']
+        counters['rejected_other'] = (counters['rejected']-counters['arrival_rejected']
+                                      -counters['path_rejected']-counters['unchanged'])
+        selections[ship] += 1
+        acceptances = self.state['ship_acceptances'].copy()
+        acceptances[ship] += int(accepted)
+        objective_counts = self.state['objective_ship_counts'].copy()
+        maximum = max(self.report['ship_variances'])
+        for i, variance in enumerate(self.report['ship_variances']):
+            objective_counts[i] += int(variance == maximum)
+        # Commit a full trial, including scheduler counters and the RNG, only
+        # after its incumbent has passed complete-fleet and official validation.
         next_state = dict(self.state, chromosome=best_vector, iterations=iteration+1,
-                          rng_state=rng.getstate())
+                          rng_state=rng.getstate(), ship_selections=selections,
+                          ship_acceptances=acceptances, objective_ship_counts=objective_counts,
+                          diagnostics=counters)
         self.state, self.report = next_state, best_report
 
     def snapshot(self, elapsed, interrupted=False):
         report = dict(self.report, seed=self.state['seed'], initial_score=self.state['initial_score'],
                       loaded_score=self.loaded_score, iterations=self.state['iterations'],
-                      elapsed_search_seconds=elapsed, interrupted=interrupted)
+                      elapsed_search_seconds=elapsed, interrupted=interrupted,
+                      ship_policy=self.state['ship_policy'], ship_selections=self.state['ship_selections'],
+                      ship_acceptances=self.state['ship_acceptances'],
+                      objective_ship_counts=self.state['objective_ship_counts'],
+                      bottleneck_ships=[i+1 for i in bottleneck_ships(self.report['ship_variances'])],
+                      diagnostics=self.state['diagnostics'])
         return dict(self.state, elapsed_search_seconds=elapsed, report=report)
 
 
@@ -205,12 +260,14 @@ def publish(output, snapshot, fingerprints):
 
 def run_warm_start(database, output, *, initial_solution=None, resume=None,
                    max_runtime=60., checkpoint_interval=30., seed=42,
-                   max_iterations=None, progress=print):
+                   max_iterations=None, progress=print, ship_policy=None):
     """Optimize for a new per-invocation budget, preserving the verified incumbent.
 
     max_iterations is an optional deterministic trial budget for programmatic
     callers. Interrupted partial trials restart from their saved random state.
     """
+    if ship_policy is not None and ship_policy not in POLICIES:
+        raise ValueError('Invalid ship policy.')
     if (initial_solution is None) == (resume is None):
         raise ValueError('Provide exactly one initial solution or resume checkpoint.')
     if not math.isfinite(max_runtime) or max_runtime < 0:
@@ -251,7 +308,7 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         network = Network(problem)
         progress('Loading official ESA evaluator and validating incumbent (outside search budget).')
         validator = OfficialEvaluator(database, problem.n_ships)
-        search = WarmSearch(problem, network, validator, chromosome, seed, state)
+        search = WarmSearch(problem, network, validator, chromosome, seed, state, policy=ship_policy)
         if state is None:
             search.state['initial_solution_path'] = str(Path(initial_solution).resolve())
         exported = output / 'solution.npy'

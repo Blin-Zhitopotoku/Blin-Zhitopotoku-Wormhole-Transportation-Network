@@ -60,11 +60,47 @@ $env:MPLCONFIGDIR = Join-Path (Get-Location) '.matplotlib-cache'
 .venv/Scripts/python.exe wormhole_solver.py --initial-solution results/solution.npy --max-runtime 600 --checkpoint-interval 30 --output results-warm
 ```
 
-Warm-start reconstructs the loaded routes and retains their fleet as its incumbent. It first tries local route improvements within the arrival interval permitted by the other ships, then proposes randomized short segment reconnections with a bounded beam. It considers ships in descending variance order over repeated passes and checks the complete fleet before accepting a move. It does not invoke the original from-scratch constructor. On minimax plateaus it can improve secondary ship costs while keeping the primary objective unchanged.
+Warm-start reconstructs the loaded routes and retains their fleet as its incumbent. It first tries local route improvements within the arrival interval permitted by the other ships, then proposes randomized short segment reconnections with a bounded beam. New warm searches prioritize the ships within 5% of the largest current variance, share work fairly among those near bottlenecks, and spend every tenth trial exploring an underserved ship. They check the complete fleet before accepting a move. It does not invoke the original from-scratch constructor. On minimax plateaus it can improve secondary ship costs while keeping the primary objective unchanged.
 
 The loaded solution, every accepted candidate, and the final solution are checked with the supplied official ESA evaluator. An invalid or malformed input fails before creating a checkpoint or exporting a solution. Every exported incumbent is feasible and has an official objective no greater than the solution loaded for that invocation. The original input file and the repository's `results/` files are protected, including file aliases. To start from a previous NPY while keeping it intact, choose a different, fresh output directory.
 
 `--max-runtime` is the **optimization budget in seconds**; warm-start defaults to 60 seconds. Database loading, graph construction, initial ESA validation and final ESA validation/export are additional work. The official NetworkX graph is loaded once per invocation and can take substantial time and memory on this two-million-edge instance. Search uses cooperative deadline checks and may finish a short validation or filesystem operation after its deadline. A budget of zero validates and checkpoints the loaded solution without editing routes. The original multistart mode also accepts the limit and returns its best complete feasible fleet; if none has been found, it exits without a solution. `--restarts` and `--attempts` configure the original multistart mode only.
+
+## Bottleneck-driven warm optimization
+
+The ESA objective is `10000 * max(ship_variances)`. The default policy for a **new** warm search is now `bottleneck`: nine out of ten trials target ships at or above 95% of the current maximum variance. The least-served eligible ship is selected first, with higher variance breaking equal service counts. This includes exact ties and near ties. The remaining tenth trial explores the least-served ship in the fleet. The 95% threshold and 90% allocation are heuristic search settings, not ESA constraints.
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution results-warm-verified/solution.npy --ship-policy bottleneck --max-runtime 600 --output results-bottleneck
+```
+
+Each trial recalculates priorities from the current complete-fleet report, generates alternatives for the selected ship, and checks the full fleet's origins, directed paths, arrival spread and chronological penalties. An accepted move must improve `(official objective, descending sorted ship variances)` lexicographically. This permits reducing a second tied bottleneck while the objective remains unchanged, without permitting an increase in the official objective. Every accepted incumbent is independently checked by ESA and atomically checkpointed. Single-ship arrival bounds are derived from all other ships' current arrivals.
+
+The first visit to each selected ship, and every 32nd subsequent visit, performs local polishing; other visits use the existing randomized segment reconnect search. The route neighborhoods remain conservative: this change reallocates search effort rather than implementing global routing or a new sharing model.
+
+`--ship-policy round-robin` retains the previous warm search for comparison. Resume retains a checkpoint's saved policy. Checkpoints created before policy metadata existed retain the legacy round-robin policy unless explicitly migrated:
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --resume results-warm-verified/checkpoint.json --ship-policy bottleneck --max-runtime 600 --output results-bottleneck-resumed
+```
+
+The selected policy, per-ship selection/acceptance counts, objective-setting ship counts and candidate diagnostics are saved with the random state. Diagnostic counters cover completed trials: `generated` counts all returned proposals, including unchanged routes; `evaluated` counts changed complete-fleet candidates; `accepted + rejected = generated`. Rejection counters separate unchanged routes, invalid origins/paths, arrival violations, and remaining non-improving/unselected proposals. `individual_improvements_without_global_gain` counts feasible candidates that reduce the modified ship's penalized variance without strictly lowering the fleet objective; some are accepted as secondary improvements. Interrupted partial trials do not commit their counters or random state. Legacy checkpoints start these new counters at zero when first loaded.
+
+Run the matched-budget benchmark in a fresh directory:
+
+```powershell
+.venv/Scripts/python.exe benchmark_bottlenecks.py --seconds 20 --seeds 0 1 2 3 4 5 6 7 8 9 --output benchmark-bottlenecks-new
+```
+
+It compares the original from-scratch solver, the previous warm scheduler, and the bottleneck policy with the same per-arm wall-time search budget. Both warm policies start from the same existing feasible NPY. Initial graph/database loading and initial/final official checks are reported separately from search; candidate ESA checks and checkpoint writes count against warm search time. The original solver's per-run sparse index construction is included in its budget. A reused feasible initial solution is an advantage of warm-start, so the two warm arms are the controlled comparison of scheduler behavior. Execution order rotates across seeds. Raw metadata, input hashes, per-seed scores, stage timings, route/edge audits and complete checkpoints are retained. `best.json` points to the best feasible result without overwriting existing solutions. See `BOTTLENECK_OPTIMIZATION.md` for measured results and limitations.
+
+The completed benchmark covered **10 seeds, 3 arms, 20 seconds per arm**. Bottleneck warm search averaged **429.755076**, versus **430.867451** for previous warm search, winning 9 of 10 paired seeds. The best new score is **428.2623813014652**, with all endpoints ESA-validated and existing results unchanged. The full suite now passes **48 tests**. The retained best can be resumed with:
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --resume benchmark-bottlenecks/seed-09/bottleneck/checkpoint.json --max-runtime 600 --output results-bottleneck-next
+```
+
+Detailed per-ship costs, rejection counts, timing tables, caveats and ranked next steps are in [BOTTLENECK_OPTIMIZATION.md](BOTTLENECK_OPTIMIZATION.md).
 
 ## Checkpoints and interrupted runs
 
@@ -84,7 +120,7 @@ Files are written through flushed temporary siblings and atomic replacement. `ch
 
 The official evaluator dependencies are mandatory for warm-start; validation is never silently skipped. The standalone evaluator also reproduces float32 window subtraction, including nonrepresentable values such as 0.6. See `OPTIMIZATION_PLAN.md` for the original analysis, baseline and remaining search limitations. These heuristics cannot guarantee that a given runtime budget produces an improvement.
 
-The development verification run passed **35 automated tests** with the official dependencies installed. On the full database, an 8-second warm search followed by a 5-second checkpoint resume improved the baseline objective from **431.51475976628717** to **431.036939007754**. The original baseline hashes remained unchanged, and the original solver ran with packages disabled (`python -S`), reproducing its first-restart score **437.71054453827674**. The improved, independently ESA-validated result is retained in `results-warm-verified/`:
+The earlier warm-start verification run passed **35 automated tests** with the official dependencies installed. On the full database, an 8-second warm search followed by a 5-second checkpoint resume improved the baseline objective from **431.51475976628717** to **431.036939007754**. The original baseline hashes remained unchanged, and the original solver ran with packages disabled (`python -S`), reproducing its first-restart score **437.71054453827674**. The improved, independently ESA-validated result is retained in `results-warm-verified/`:
 
 ```powershell
 .venv/Scripts/python.exe wormhole_solver.py --resume results-warm-verified/checkpoint.json --max-runtime 600

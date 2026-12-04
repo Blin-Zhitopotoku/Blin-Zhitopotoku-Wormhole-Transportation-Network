@@ -1,0 +1,29 @@
+{
+  "seed": 1,
+  "mode": "cold",
+  "budget_seconds": 20.0,
+  "feasible": true,
+  "generated": 1,
+  "accepted": 1,
+  "rejected": 0,
+  "aborted_trial": false,
+  "elapsed_seconds": 20.005633900000248,
+  "stage_seconds": {
+    "graph_index": 1.268760700000712,
+    "suffixes": 15.342950500003099,
+    "construction": 3.2324996999996074,
+    "local_polish": 0.14213630000176636,
+    "fleet_evaluation": 0.006014800000230025
+  },
+  "fitness": [
+    446.07023367916554,
+    0.0,
+    0.0,
+    -0.00151824951171875
+  ],
+  "objective": 446.07023367916554,
+  "objective_ships": [
+    1
+  ],
+  "solution_path": "C:\\Users\\blinz\\Documents\\GitHub\\Blin-Zhitopotoku-Wormhole-Transportation-Network\\benchmark-bottlenecks\\seed-01\\cold\\solution.npy"
+}
