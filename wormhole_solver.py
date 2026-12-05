@@ -130,7 +130,7 @@ class Network:
     def edge(self, source, target):
         if not 1 <= source <= self.n_nodes:
             return None
-        lo, hi = self.indptr[source:source+2]
+        lo, hi = self.indptr[source], self.indptr[source+1]
         edge = bisect.bisect_left(self.targets, target, lo, hi)
         return edge if edge < hi and self.targets[edge] == target else None
 
@@ -285,6 +285,10 @@ def main():
     parser.add_argument('--ship-policy', choices=('bottleneck', 'round-robin'), help='Warm ship selection (new runs default to bottleneck; resume keeps saved policy).')
     parser.add_argument('--resume', type=Path, help='Resume a warm-start checkpoint.json, including random state.')
     parser.add_argument('--max-runtime', type=float, help='Optimization seconds; warm-start default: 60. Setup and final validation are extra.')
+    parser.add_argument('--workers', type=int, help='Independent warm-start workers (default: 1; resume restores count).')
+    parser.add_argument('--worker-seeds', nargs='+', type=int, help='One distinct reproducible seed per worker.')
+    parser.add_argument('--backend', choices=('optimized', 'python', 'reference'), help='Performance backend (default: optimized; resume restores backend).')
+    parser.add_argument('--graph-cache', type=Path, help='Writable shared graph cache (default: .performance-cache/graphs).')
     parser.add_argument('--checkpoint-interval', type=float, default=30., help='Seconds between warm-start checkpoints (default: 30).')
     args = parser.parse_args()
     if args.restarts < 1 or args.attempts < 1:
@@ -302,10 +306,13 @@ def main():
             report = run_warm_start(args.database, output, initial_solution=args.initial_solution,
                                     resume=args.resume, max_runtime=60. if args.max_runtime is None else args.max_runtime,
                                     checkpoint_interval=args.checkpoint_interval, seed=args.seed, ship_policy=args.ship_policy,
-                                    search_mode=args.search_mode, operators=args.lns_operators)
+                                    search_mode=args.search_mode, operators=args.lns_operators, workers=args.workers,
+                                    worker_seeds=args.worker_seeds, backend=args.backend, graph_cache=args.graph_cache)
         except (ValueError, RuntimeError, OSError) as exc:
             parser.exit(1, f'{exc}\n')
         return 130 if report['interrupted'] else 0
+    if args.workers is not None or args.worker_seeds is not None or args.backend is not None or args.graph_cache is not None:
+        parser.error('--workers, --worker-seeds, --backend and --graph-cache require warm-start or resume mode.')
     start = time.perf_counter()
     problem = Problem.load(args.database)
     if args.validate:

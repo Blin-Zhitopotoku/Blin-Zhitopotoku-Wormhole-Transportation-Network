@@ -20,6 +20,8 @@ def evaluator_type():
 
 
 class OfficialEvaluator:
+    is_official = True
+
     def __init__(self, database, n_ships=12):
         try:
             import numpy as np

@@ -73,12 +73,47 @@ def blocked_except(problem, paths, removed):
 class RepairWorkspace:
     """Transient, correctness-keyed suffix cache; never stores incumbent state."""
 
-    def __init__(self, network, beam_width=48):
+    def __init__(self, network, beam_width=48, backend="optimized"):
         self.network = network
+        self.backend = backend
+        self.numpy_arrays = None
+        if backend == "optimized":
+            try:
+                import numpy as np
+                self.numpy_arrays = {name: np.frombuffer(getattr(network.problem, name), dtype="f4" if name in ("means", "variances") else "i4")
+                                     for name in ("sources", "targets", "means", "variances")}
+                self.numpy_arrays.update({name: np.frombuffer(getattr(network, name), dtype="i4")
+                                          for name in ("indptr", "reverse_ptr", "reverse_edges")})
+            except ImportError:
+                pass
         self.beam_width = beam_width
-        self.mean_min = min(network.problem.means)
-        self.mean_max = max(network.problem.means)
+        bounds = getattr(network, "mean_bounds", None)
+        self.mean_min, self.mean_max = bounds if bounds is not None else (min(network.problem.means), max(network.problem.means))
         self.suffix_cache = OrderedDict()
+        self.statistics_cache = OrderedDict()
+        self.arrival_cache = OrderedDict()
+
+    def statistics(self, path):
+        if self.backend == "reference":
+            return route_statistics(self.network, path)
+        key = tuple(path)
+        if key not in self.statistics_cache:
+            self.statistics_cache[key] = route_statistics(self.network, path)
+            if len(self.statistics_cache) > 256:
+                self.statistics_cache.popitem(last=False)
+        self.statistics_cache.move_to_end(key)
+        return self.statistics_cache[key]
+
+    def arrival(self, ship, path):
+        if self.backend == "reference":
+            return route_arrival(self.network, ship, path)
+        key = (ship, tuple(path))
+        if key not in self.arrival_cache:
+            self.arrival_cache[key] = route_arrival(self.network, ship, path)
+            if len(self.arrival_cache) > 64:
+                self.arrival_cache.popitem(last=False)
+        self.arrival_cache.move_to_end(key)
+        return self.arrival_cache[key]
 
     def suffixes(self, blocked, poll):
         key = frozenset(i for i, value in enumerate(blocked) if value)
@@ -96,47 +131,65 @@ class RepairWorkspace:
         # Label = (node, path in forward graph order, mean, variance).
         beam = [(anchor, [anchor], 0., 0.)]
         scale = budget/max(abs(desired), .001)
+        if self.numpy_arrays is not None:
+            import numpy as np
+            forbidden_mask = np.zeros(n.n_nodes+1, dtype=np.bool_)
+            if forbidden:
+                forbidden_mask[list(forbidden)] = True
         for depth in range(1, depth_limit+1):
-            pool = []
-            for node, path, mean, cost in beam:
-                poll()
-                indices = (range(n.reverse_ptr[node], n.reverse_ptr[node+1]) if reverse
-                           else range(n.indptr[node], n.indptr[node+1]))
-                for offset, index in enumerate(indices):
-                    if offset % 256 == 0:
-                        poll()
-                    edge = n.reverse_edges[index] if reverse else index
-                    nxt = p.sources[edge] if reverse else p.targets[edge]
-                    if nxt in forbidden or nxt in path:
-                        continue
-                    new_cost = cost+p.variances[edge]
-                    if new_cost >= budget:
-                        continue
-                    new_mean = mean+p.means[edge]
-                    remaining = total_hops-depth
-                    # Optimistic bounds allow BOTH signs. No earlier-time
-                    # dominance rule, negative-time Dijkstra, or monotone walk.
-                    if (new_mean+remaining*self.mean_min > upper
-                            or new_mean+remaining*self.mean_max < lower):
-                        continue
-                    proportion = depth/total_hops
-                    deviation = max(lower*proportion-new_mean,
-                                    new_mean-upper*proportion, 0.)
-                    rank = (new_cost+scale*deviation)*rng.uniform(1., 1.1)
-                    sequence = [nxt]+path if reverse else path+[nxt]
-                    pool.append((rank, nxt, sequence, new_mean, new_cost))
-            best = heapq.nsmallest(self.beam_width, pool, key=lambda label: label[0])
-            beam = [(node, path, mean, cost) for _, node, path, mean, cost in best]
-            # Keep the incumbent corridor as one extra label. Alternatives can
-            # meet it without requiring two unrelated narrow beams to collide.
+            if self.numpy_arrays is not None:
+                from vector_beam import expand
+                beam = expand(self, beam, depth, total_hops, lower, upper, scale, budget,
+                              forbidden_mask, reverse, rng, poll)
+            else:
+                beam = self._python_expand(beam, depth, total_hops, lower, upper, scale,
+                                           budget, forbidden, reverse, rng, poll)
+            # Preserve the incumbent corridor as one additional label.
             if depth < len(corridor):
                 path = corridor[-depth-1:] if reverse else corridor[:depth+1]
                 if not any(node in forbidden for node in (path[:-1] if reverse else path[1:])):
-                    mean, cost = route_statistics(n, path)
+                    mean, cost = self.statistics(path)
                     beam.append((path[0] if reverse else path[-1], path, mean, cost))
             if not beam:
                 break
         return beam if depth_limit == 0 or (beam and len(beam[0][1]) == depth_limit+1) else []
+
+    def _python_expand(self, beam, depth, total_hops, lower, upper, scale, budget,
+                       forbidden, reverse, rng, poll):
+        n, p = self.network, self.network.problem
+        pool = []
+        for node, path, mean, cost in beam:
+            poll()
+            indices = (range(n.reverse_ptr[node], n.reverse_ptr[node+1]) if reverse
+                       else range(n.indptr[node], n.indptr[node+1]))
+            for offset, index in enumerate(indices):
+                if offset % 256 == 0:
+                    poll()
+                edge = n.reverse_edges[index] if reverse else index
+                nxt = p.sources[edge] if reverse else p.targets[edge]
+                if nxt in forbidden or nxt in path:
+                    continue
+                new_cost = cost+p.variances[edge]
+                if new_cost >= budget:
+                    continue
+                new_mean = mean+p.means[edge]
+                remaining = total_hops-depth
+                # Optimistic bounds allow BOTH signs. No earlier-time
+                # dominance rule, negative-time Dijkstra, or monotone walk.
+                if (new_mean+remaining*self.mean_min > upper
+                        or new_mean+remaining*self.mean_max < lower):
+                    continue
+                proportion = depth/total_hops
+                deviation = max(lower*proportion-new_mean,
+                                new_mean-upper*proportion, 0.)
+                rank = (new_cost+scale*deviation)*rng.uniform(1., 1.1)
+                sequence = ([nxt]+path if reverse else path+[nxt]) if self.backend == "reference" else path
+                pool.append((rank, nxt, sequence, new_mean, new_cost))
+        best = heapq.nsmallest(self.beam_width, pool, key=lambda label: label[0])
+        if self.backend == "reference":
+            return [(node, path, mean, cost) for _, node, path, mean, cost in best]
+        return [(node, [node]+path if reverse else path+[node], mean, cost)
+                for _, node, path, mean, cost in best]
 
     def repair_segment(self, paths, report, ship, size, rng, poll):
         n, p = self.network, self.network.problem
@@ -146,7 +199,7 @@ class RepairWorkspace:
         start = rng.randrange(len(original)-size)
         end = start+size
         corridor = original[start:end+1]
-        old_mean, old_cost = route_statistics(n, corridor)
+        old_mean, old_cost = self.statistics(corridor)
         others = [arrival for i, arrival in enumerate(report['arrivals']) if i != ship]
         lower = max(others)-p.window if others else -math.inf
         upper = min(others)+p.window if others else math.inf
@@ -182,7 +235,7 @@ class RepairWorkspace:
                 if set(prefix).intersection(suffix):
                     continue
                 candidate = original[:start]+prefix+suffix+original[end+1:]
-                if len(candidate)-1 > p.jump_limit or not lower <= route_arrival(n, ship, candidate) <= upper:
+                if len(candidate)-1 > p.jump_limit or not lower <= self.arrival(ship, candidate) <= upper:
                     continue
                 fleet = paths.copy()
                 fleet[ship] = candidate
@@ -297,7 +350,7 @@ def step(search, poll):
         poll()
         workspace = getattr(search, '_repair_workspace', None)
         if workspace is None:
-            workspace = RepairWorkspace(search.network)
+            workspace = RepairWorkspace(search.network, backend=search.backend)
             search._repair_workspace = workspace
         fleets, info = workspace.propose(operator, search.report['paths'], search.report, ship,
                                          rng, poll, record['calls'])
@@ -311,8 +364,7 @@ def step(search, poll):
             if fleet == search.report['paths']:
                 counters['unchanged'] += 1
                 continue
-            vector = p.encode(fleet)
-            report = evaluate(p, vector, search.network)
+            report = search.candidate_report(fleet)
             counters['evaluated'] += 1
             record['evaluated'] += 1
             individual = any(a < b for a, b in zip(report['ship_variances'], search.report['ship_variances']))
@@ -328,7 +380,7 @@ def step(search, poll):
                 counters['individual_improvements_without_global_gain'] += int(individual and report['fitness'][0] >= search.report['fitness'][0])
                 counters['feasible_primary_candidates'] += int(report['fitness'][0] < search.report['fitness'][0])
             if report['feasible'] and search.rank(report) < search.rank(best_report):
-                best_vector, best_report = vector, report
+                best_vector, best_report = p.encode(fleet), report
         if best_vector is not search.state['chromosome']:
             best_report = search.checked_report(best_vector)
             if best_report['fitness'][0] > search.loaded_score or search.rank(best_report) >= search.rank(search.report):
