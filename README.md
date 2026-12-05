@@ -66,6 +66,59 @@ The loaded solution, every accepted candidate, and the final solution are checke
 
 `--max-runtime` is the **optimization budget in seconds**; warm-start defaults to 60 seconds. Database loading, graph construction, initial ESA validation and final ESA validation/export are additional work. The official NetworkX graph is loaded once per invocation and can take substantial time and memory on this two-million-edge instance. Search uses cooperative deadline checks and may finish a short validation or filesystem operation after its deadline. A budget of zero validates and checkpoints the loaded solution without editing routes. The original multistart mode also accepts the limit and returns its best complete feasible fleet; if none has been found, it exits without a solution. `--restarts` and `--attempts` configure the original multistart mode only.
 
+## Adaptive Large Neighborhood Search (LNS)
+
+Enable LNS on an existing feasible solution:
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution benchmark-bottlenecks/seed-09/bottleneck/solution.npy --search-mode lns --max-runtime 600 --output results-lns
+```
+
+`--search-mode local` retains the previous bottleneck-driven optimizer and remains the compatibility default. Resume restores the saved search mode; add `--search-mode lns` to migrate an older local checkpoint. The incumbent, origin/path validity, 500-jump limit, synchronized arrivals, complete chronological penalties and official minimax objective are checked before committing an improvement. LNS preserves the existing sorted-variance secondary criterion and never exports a result worse than its loaded feasible incumbent.
+
+LNS supports these destroy-and-repair operators:
+
+| Name | Reconstruction |
+| --- | --- |
+| `local` | Previous local polishing and small random reconnects |
+| `segment-3` | Destroy approximately 3 edges, replace with a constrained path |
+| `segment-5` | Destroy approximately 5 edges |
+| `segment-10` | Destroy approximately 10 edges |
+| `segment-20` | Destroy approximately 20 edges |
+| `whole-route` | Rebuild one entire ship route, including alternative allowed origins |
+| `multi-ship` | Rebuild a bottleneck and another high-variance or arrival-boundary ship together |
+
+The retained default pool is `local segment-5 segment-10 segment-20`. A three-seed all-operator pilot found useful improvements from these operators; 3-edge repair produced no candidates, while whole-route and multi-ship reconstruction produced feasible but non-improving alternatives and consumed substantial time. Those operators remain available explicitly and are tested. This is evidence for the supplied instance and short budgets, not a claim that they are never useful.
+
+To investigate every implemented neighborhood:
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution benchmark-bottlenecks/seed-09/bottleneck/solution.npy --search-mode lns --lns-operators local segment-3 segment-5 segment-10 segment-20 whole-route multi-ship --max-runtime 600 --output results-lns-all
+```
+
+Segment repair uses bounded bidirectional labels with signed temporal resources, an exact hop allowance, visited-node exclusions, and a preserved incumbent corridor. A replacement may use one fewer through two more edges, subject to the remaining jump budget. It filters reconstructed routes by float32 arrival time before complete-fleet evaluation. It is a heuristic constrained path search, not an exact shortest-path certificate. Whole-route repair uses variance-weighted suffix trees plus randomized temporal routing. The suffix cache is keyed by the exact reserved-node set; it never reuses an invalid blocked-node tree. Multi-ship proposals are committed together only after the whole fleet improves.
+
+Adaptive selection first samples every enabled eligible operator, then weights operators by their accepted primary/secondary improvements and relative objective gains, adjusted by fixed work-cost priors. Measured runtime is recorded but does not drive random choices, preserving deterministic fixed-trial continuation. If enabled segments are too large for a selected short route, the local operator is a fallback.
+
+`report.json` and `checkpoint.json` contain `search_mode`, `lns_operators`, `operator_stats` and current `operator_weights`. Each operator records calls, generated/evaluated/feasible fleets, accepted primary/secondary moves, objective gain, failures, timeouts, elapsed seconds, destroyed-neighborhood size and accepted changed edges. `ships_repaired` records the scope of completed repair attempts; it is not the count of accepted ship changes. Interrupted partial trials update only timeout/runtime telemetry; routes, random state and adaptation decisions roll back.
+
+The benchmark tool archives source text/hashes and environment, preserves every existing solution artifact, uses separate pilot and evaluation seeds, rotates arm order, saves every improved incumbent, and officially verifies final results:
+
+```powershell
+.venv/Scripts/python.exe benchmark_lns.py --modes lns-all --seconds 30 --seeds 0 1 2 --output benchmark-lns-pilot-new
+.venv/Scripts/python.exe benchmark_lns.py --modes previous lns --seconds 30 --seeds 10 11 12 13 14 15 16 17 18 19 --output benchmark-lns-new
+```
+
+Both evaluation arms start from the same fixed feasible solution and receive equal search budgets. Graph/evaluator setup and final checks are extra; candidate validation and checkpoint writes count against search time. Short cooperative deadline overruns are recorded. See [LNS_OPTIMIZATION.md](LNS_OPTIMIZATION.md) for the algorithm investigation, operator evidence and completed benchmark results.
+
+The independent comparison used **10 held-out seeds, 30 seconds per arm**. LNS won **10/10** pairs: mean objective **407.726685** versus **426.319380** for the previous bottleneck optimizer. The best new score is **393.8633483630838**, independently ESA-verified. **69 tests passed**, and existing solution artifacts were preserved. Timings include small cooperative overruns; a completed checkpoint was recovered after one Windows final-export error, with provenance documented in the report.
+
+The retained best and its adaptive state are in `results-lns-best/`:
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --resume results-lns-best/checkpoint.json --max-runtime 600 --output results-lns-next
+```
+
 ## Bottleneck-driven warm optimization
 
 The ESA objective is `10000 * max(ship_variances)`. The default policy for a **new** warm search is now `bottleneck`: nine out of ten trials target ships at or above 95% of the current maximum variance. The least-served eligible ship is selected first, with higher variance breaking equal service counts. This includes exact ties and near ties. The remaining tenth trial explores the least-served ship in the fleet. The 95% threshold and 90% allocation are heuristic search settings, not ESA constraints.

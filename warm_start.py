@@ -85,7 +85,16 @@ def atomic_write(path, writer):
         writer(temporary)
         with temporary.open('r+b') as stream:
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        for attempt in range(7):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError as exc:
+                # Windows indexers/antivirus can briefly hold the destination.
+                # Retry only access/sharing/lock errors; never truncate a target.
+                if getattr(exc, 'winerror', None) not in (5, 32, 33) or attempt == 6:
+                    raise
+                time.sleep(min(.005*2**attempt, .1))
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -114,7 +123,8 @@ def tuple_state(value):
 class WarmSearch:
     """The state changes only after a complete, officially verified trial."""
 
-    def __init__(self, problem, network, validator, chromosome, seed=42, state=None, policy=None):
+    def __init__(self, problem, network, validator, chromosome, seed=42, state=None, policy=None,
+                 search_mode=None, operators=None):
         self.problem, self.network, self.validator = problem, network, validator
         report = self.checked_report(chromosome)
         self.loaded_score = report['fitness'][0]
@@ -144,6 +154,30 @@ class WarmSearch:
                 raise ValueError(f'Invalid checkpoint {key}.')
         if any(type(v) is not int or v < 0 for v in self.state['diagnostics'].values()):
             raise ValueError('Invalid checkpoint diagnostics.')
+        self.state['search_mode'] = search_mode or state.get('search_mode', 'local')
+        if self.state['search_mode'] not in ('local', 'lns'):
+            raise ValueError('Invalid search mode.')
+        if operators is not None and self.state['search_mode'] != 'lns':
+            raise ValueError('Operator selection requires LNS mode.')
+        if self.state['search_mode'] == 'lns':
+            from lns import OPERATORS, DEFAULT_OPERATORS, empty_operator_stats
+            selected = list(operators if operators is not None else state.get('lns_operators', DEFAULT_OPERATORS))
+            if not selected or len(selected) != len(set(selected)) or any(name not in OPERATORS for name in selected):
+                raise ValueError('Invalid LNS operator list.')
+            self.state['lns_operators'] = selected
+            self.state.setdefault('operator_stats', {name: empty_operator_stats() for name in OPERATORS})
+            for name in OPERATORS:
+                self.state['operator_stats'].setdefault(name, empty_operator_stats())
+                record = self.state['operator_stats'][name]
+                if not isinstance(record, dict) or set(record) != set(empty_operator_stats()):
+                    raise ValueError('Invalid operator statistics.')
+                for key, value in record.items():
+                    if key in ('seconds', 'objective_gain', 'reward'):
+                        valid = isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+                    else:
+                        valid = type(value) is int and value >= 0
+                    if not valid:
+                        raise ValueError('Invalid operator statistics value.')
 
     def checked_report(self, chromosome):
         report = evaluate(self.problem, chromosome, self.network)
@@ -158,6 +192,9 @@ class WarmSearch:
         return (report['fitness'][0], *sorted(report['ship_variances'], reverse=True))
 
     def step(self, poll):
+        if self.state['search_mode'] == 'lns':
+            from lns import step
+            return step(self, poll)
         p = self.problem
         rng = random.Random()
         rng.setstate(tuple_state(self.state['rng_state']))
@@ -243,7 +280,11 @@ class WarmSearch:
                       ship_acceptances=self.state['ship_acceptances'],
                       objective_ship_counts=self.state['objective_ship_counts'],
                       bottleneck_ships=[i+1 for i in bottleneck_ships(self.report['ship_variances'])],
-                      diagnostics=self.state['diagnostics'])
+                      diagnostics=self.state['diagnostics'], search_mode=self.state['search_mode'])
+        if self.state['search_mode'] == 'lns':
+            from lns import operator_weights
+            report.update(lns_operators=self.state['lns_operators'], operator_stats=self.state['operator_stats'],
+                          operator_weights=operator_weights(self.state['operator_stats'], self.state['lns_operators']))
         return dict(self.state, elapsed_search_seconds=elapsed, report=report)
 
 
@@ -260,12 +301,16 @@ def publish(output, snapshot, fingerprints):
 
 def run_warm_start(database, output, *, initial_solution=None, resume=None,
                    max_runtime=60., checkpoint_interval=30., seed=42,
-                   max_iterations=None, progress=print, ship_policy=None):
+                   max_iterations=None, progress=print, ship_policy=None, search_mode=None, operators=None):
     """Optimize for a new per-invocation budget, preserving the verified incumbent.
 
     max_iterations is an optional deterministic trial budget for programmatic
     callers. Interrupted partial trials restart from their saved random state.
     """
+    if search_mode is not None and search_mode not in ('local', 'lns'):
+        raise ValueError('Invalid search mode.')
+    if operators is not None and search_mode == 'local':
+        raise ValueError('Operator selection requires LNS mode.')
     if ship_policy is not None and ship_policy not in POLICIES:
         raise ValueError('Invalid ship policy.')
     if (initial_solution is None) == (resume is None):
@@ -308,7 +353,8 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         network = Network(problem)
         progress('Loading official ESA evaluator and validating incumbent (outside search budget).')
         validator = OfficialEvaluator(database, problem.n_ships)
-        search = WarmSearch(problem, network, validator, chromosome, seed, state, policy=ship_policy)
+        search = WarmSearch(problem, network, validator, chromosome, seed, state, policy=ship_policy,
+                            search_mode=search_mode, operators=operators)
         if state is None:
             search.state['initial_solution_path'] = str(Path(initial_solution).resolve())
         exported = output / 'solution.npy'
