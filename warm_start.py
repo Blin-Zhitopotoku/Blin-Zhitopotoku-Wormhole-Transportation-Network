@@ -1,6 +1,7 @@
 """Incumbent route optimization with verified, atomic, resumable checkpoints."""
 
 from contextlib import contextmanager
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -124,7 +125,7 @@ class WarmSearch:
     """The state changes only after a complete, officially verified trial."""
 
     def __init__(self, problem, network, validator, chromosome, seed=42, state=None, policy=None,
-                 search_mode=None, operators=None, backend="optimized"):
+                 search_mode=None, operators=None, backend="optimized", arrival_strategy=None, arrival_centre=None):
         if backend not in ("reference", "optimized", "python"):
             raise ValueError("Invalid performance backend.")
         self.backend = backend
@@ -142,6 +143,21 @@ class WarmSearch:
         rng = random.Random()
         rng.setstate(tuple_state(state['rng_state']))
         self.state, self.report = dict(state), report
+        strategy = arrival_strategy or state.get('arrival_strategy', 'off')
+        if strategy not in ('off', 'adaptive'):
+            raise ValueError('Invalid arrival strategy.')
+        if arrival_centre is not None and (not math.isfinite(arrival_centre) or strategy != 'adaptive'):
+            raise ValueError('A finite arrival centre requires the adaptive arrival strategy.')
+        self.state['arrival_strategy'] = strategy
+        if strategy == 'adaptive':
+            from lns import arrival_state, empty_operator_stats, validate_arrival_state
+            if 'arrival_search' not in self.state or (arrival_centre is not None
+                    and self.state['arrival_search'].get('fixed') != arrival_centre):
+                self.state['arrival_search'] = arrival_state(problem, report, arrival_centre)
+            window = self.state['arrival_search']
+            validate_arrival_state(window, problem, network)
+            self.state.setdefault('operator_stats', {})
+            self.state['operator_stats'].setdefault('arrival-window', empty_operator_stats())
         # Legacy checkpoints retain their old trial sequence unless migration is
         # explicitly requested. New searches use the bottleneck policy.
         self.state['ship_policy'] = policy or state.get('ship_policy', 'round-robin' if 'report' in state else 'bottleneck')
@@ -205,6 +221,25 @@ class WarmSearch:
         return (report['fitness'][0], *sorted(report['ship_variances'], reverse=True))
 
     def step(self, poll):
+        if self.state['arrival_strategy'] == 'adaptive':
+            # Time sharing is per invocation, including failed/window setup work.
+            # It keeps broad window exploration below ~12% after one bounded
+            # initial probe. Scheduling under wall-clock budgets is not bitwise
+            # reproducible; the sampler and its route bank remain resumable.
+            total, spent = getattr(self, '_arrival_work', (0., 0.))
+            arrival = self.state['iterations'] % 16 == 0 and spent <= .12*total
+            started = time.perf_counter()
+            try:
+                if arrival:
+                    from lns import step
+                    return step(self, poll, arrival_only=True)
+                return self._route_step(poll)
+            finally:
+                duration = time.perf_counter()-started
+                self._arrival_work = (total+duration, spent+(duration if arrival else 0.))
+        return self._route_step(poll)
+
+    def _route_step(self, poll):
         if self.state['search_mode'] == 'lns':
             from lns import step
             return step(self, poll)
@@ -236,6 +271,7 @@ class WarmSearch:
         counters['trials'] += 1
         counters['generated'] += len(candidates)
         best_report, best_vector = self.report, self.state['chromosome']
+        archived = None
         for candidate in candidates:
             poll()
             if candidate == paths[ship]:
@@ -243,6 +279,13 @@ class WarmSearch:
                 continue
             fleet = paths.copy()
             fleet[ship] = candidate
+            if self.state['arrival_strategy'] == 'adaptive':
+                from lns import RepairWorkspace
+                if not hasattr(self, '_repair_workspace'):
+                    self._repair_workspace = RepairWorkspace(self.network, backend=self.backend)
+                if archived is None:
+                    archived = deepcopy(self.state['arrival_search'])
+                self._repair_workspace.remember_routes(archived, fleet)
             report = self.candidate_report(fleet)
             counters['evaluated'] += 1
             individual_gain = report['ship_variances'][ship] < self.report['ship_variances'][ship]
@@ -283,6 +326,8 @@ class WarmSearch:
                           ship_acceptances=acceptances, objective_ship_counts=objective_counts,
                           diagnostics=counters)
         self.state, self.report = next_state, best_report
+        if archived is not None:
+            self.state['arrival_search'] = archived
 
     def snapshot(self, elapsed, interrupted=False):
         report = dict(self.report, seed=self.state['seed'], initial_score=self.state['initial_score'],
@@ -294,6 +339,13 @@ class WarmSearch:
                       bottleneck_ships=[i+1 for i in bottleneck_ships(self.report['ship_variances'])],
                       diagnostics=self.state['diagnostics'], search_mode=self.state['search_mode'])
         report["performance_backend"] = self.backend
+        report['arrival_strategy'] = self.state['arrival_strategy']
+        if 'arrival_search' in self.state:
+            # Routes are stored once, in the checkpoint, not duplicated in reports.
+            report['arrival_search'] = {k: v for k, v in self.state['arrival_search'].items() if k != 'routes'}
+            report['arrival_search']['archived_routes'] = sum(map(len, self.state['arrival_search']['routes']))
+        if self.state['arrival_strategy'] == 'adaptive':
+            report['arrival_work_seconds'] = dict(zip(('total', 'windows'), getattr(self, '_arrival_work', (0., 0.))))
         if "performance" in self.state:
             report["performance"] = self.state["performance"]
         if "parallel" in self.state:
@@ -362,7 +414,8 @@ def publish(output, snapshot, fingerprints, *, search=None):
 def run_warm_start(database, output, *, initial_solution=None, resume=None,
                    max_runtime=60., checkpoint_interval=30., seed=42,
                    max_iterations=None, progress=print, ship_policy=None, search_mode=None, operators=None,
-                   workers=None, worker_seeds=None, backend=None, graph_cache=None):
+                   workers=None, worker_seeds=None, backend=None, graph_cache=None,
+                   arrival_strategy=None, arrival_centre=None):
     """Optimize for a new per-invocation budget, preserving the verified incumbent.
 
     max_iterations is an optional deterministic trial budget for programmatic
@@ -436,7 +489,8 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         progress('Loading official ESA evaluator and validating incumbent (outside search budget).')
         validator = OfficialEvaluator(database, problem.n_ships)
         search = WarmSearch(problem, network, validator, chromosome, seed, state, policy=ship_policy,
-                            search_mode=search_mode, operators=operators, backend=backend)
+                            search_mode=search_mode, operators=operators, backend=backend,
+                            arrival_strategy=arrival_strategy, arrival_centre=arrival_centre)
         def save(snapshot):
             if output.resolve().name == 'results':
                 return publish(output, snapshot, fingerprints, search=search)

@@ -282,6 +282,8 @@ def main():
     parser.add_argument('--initial-solution', type=Path, help='Continue optimizing a feasible NPY (default: results/solution.npy beside the solver).')
     parser.add_argument('--from-scratch', action='store_true', help='Run the original multistart solver; requires a fresh experimental --output directory.')
     parser.add_argument('--search-mode', choices=('local', 'lns'), help='Warm search mode (default: local; resume retains saved mode).')
+    parser.add_argument('--arrival-strategy', choices=('off', 'adaptive'), help='Joint arrival-window search (default: off; resume retains setting).')
+    parser.add_argument('--arrival-centre', type=float, help='Probe one fixed window centre instead of adaptive sampling; requires --arrival-strategy adaptive.')
     parser.add_argument('--lns-operators', nargs='+', help='Enabled LNS operators; see README for names.')
     parser.add_argument('--ship-policy', choices=('bottleneck', 'round-robin'), help='Warm ship selection (new runs default to bottleneck; resume keeps saved policy).')
     parser.add_argument('--resume', type=Path, help='Resume a warm-start checkpoint.json, including random state.')
@@ -310,12 +312,14 @@ def main():
                                     resume=args.resume, max_runtime=60. if args.max_runtime is None else args.max_runtime,
                                     checkpoint_interval=args.checkpoint_interval, seed=args.seed, ship_policy=args.ship_policy,
                                     search_mode=args.search_mode, operators=args.lns_operators, workers=args.workers,
-                                    worker_seeds=args.worker_seeds, backend=args.backend, graph_cache=args.graph_cache)
+                                    worker_seeds=args.worker_seeds, backend=args.backend, graph_cache=args.graph_cache,
+                                    arrival_strategy=args.arrival_strategy, arrival_centre=args.arrival_centre)
         except (ValueError, RuntimeError, OSError) as exc:
             parser.exit(1, f'{exc}\n')
         return 130 if report['interrupted'] else 0
-    if args.workers is not None or args.worker_seeds is not None or args.backend is not None or args.graph_cache is not None:
-        parser.error('--workers, --worker-seeds, --backend and --graph-cache require warm-start or resume mode.')
+    if any(value is not None for value in (args.workers, args.worker_seeds, args.backend, args.graph_cache,
+                                          args.arrival_strategy, args.arrival_centre)):
+        parser.error('Worker, backend, cache and arrival options require warm-start or resume mode.')
     start = time.perf_counter()
     problem = Problem.load(args.database)
     if args.validate:

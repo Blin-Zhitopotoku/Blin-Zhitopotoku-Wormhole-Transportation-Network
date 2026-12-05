@@ -27,7 +27,8 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
         raise ValueError('Choose a fresh benchmark output directory.')
     if (not seeds or len(seeds) != len(set(seeds)) or not math.isfinite(seconds) or seconds <= 0
             or not modes or len(modes) != len(set(modes))
-            or any(mode not in ('previous', 'lns', 'lns-all') for mode in modes)):
+            or any(mode not in ('previous', 'lns', 'lns-all', 'arrival-local', 'arrival-lns')
+                   and not mode.startswith('window@') for mode in modes)):
         raise ValueError('Invalid seeds, budget or benchmark arms.')
     selected_operators = list(DEFAULT_OPERATORS if operators is None else operators)
     if not selected_operators or any(name not in OPERATORS for name in selected_operators):
@@ -69,9 +70,12 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
                 directory = output / f'seed-{seed:02d}' / mode
                 directory.mkdir(parents=True)
                 chosen = list(OPERATORS) if mode == 'lns-all' else selected_operators
+                local = mode in ('previous', 'arrival-local')
+                adaptive = mode.startswith(('arrival-', 'window@'))
                 search = warm.WarmSearch(problem, network, validator, initial, seed=seed, policy='bottleneck',
-                    search_mode='local' if mode == 'previous' else 'lns',
-                    operators=None if mode == 'previous' else chosen)
+                    search_mode='local' if local else 'lns', operators=None if local else chosen,
+                    arrival_strategy='adaptive' if adaptive else 'off',
+                    arrival_centre=float(mode.split('@')[1]) if mode.startswith('window@') else None)
                 search.state['initial_solution_path'] = str(Path(initial_solution).resolve())
                 warm.publish(directory, search.snapshot(0.), fingerprints)
                 timeline = [dict(seconds=0., objective=search.report['fitness'][0])]
@@ -89,7 +93,11 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
                     while True:
                         poll()
                         before = search.state['chromosome']
-                        search.step(poll)
+                        if mode.startswith('window@'):
+                            from lns import step
+                            step(search, poll, arrival_only=True)
+                        else:
+                            search.step(poll)
                         if search.state['chromosome'] is not before:
                             elapsed = time.perf_counter()-start
                             timeline.append(dict(seconds=elapsed, objective=search.report['fitness'][0]))
@@ -109,6 +117,9 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
                     iterations=search.state['iterations'], diagnostics=search.state['diagnostics'],
                     timeline=timeline, solution_path=str((directory / 'solution.npy').resolve()),
                     operator_stats=search.state.get('operator_stats', {}),
+                    arrival_search=search.snapshot(elapsed)['report'].get('arrival_search'),
+                    arrival_work_seconds=search.snapshot(elapsed)['report'].get('arrival_work_seconds'),
+                    official_validated=search.report['official_validated'],
                     ship_selections=search.state['ship_selections'])
                 warm.atomic_json(directory / 'ships.json', ship_metrics(problem, network, validator, search.state['chromosome']))
                 warm.atomic_json(directory / 'experiment.json', row)
@@ -137,7 +148,7 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
                 aggregate[key] += value
             for name, stats in row['operator_stats'].items():
                 for key, value in stats.items():
-                    by_operator[name][key] += value
+                    by_operator.setdefault(name, defaultdict(float))[key] += value
         summary[mode] = dict(mean=statistics.mean(scores), median=statistics.median(scores),
             best=min(scores), worst=max(scores), stdev=statistics.stdev(scores) if len(scores)>1 else 0.,
             diagnostics=dict(aggregate), operators={name: dict(stats) for name, stats in by_operator.items()})
@@ -170,9 +181,12 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--seeds', nargs='+', type=int, default=list(range(10)))
     parser.add_argument('--seconds', type=float, default=30.)
-    parser.add_argument('--modes', nargs='+', choices=('previous','lns','lns-all'), default=['previous','lns'])
+    parser.add_argument('--modes', nargs='+', choices=('previous','lns','lns-all','arrival-local','arrival-lns'), default=['previous','lns'])
+    parser.add_argument('--window-centres', nargs='+', type=float, help='Additional window-only diagnostic arms, each with the same runtime budget.')
     parser.add_argument('--operators', nargs='+', choices=OPERATORS)
     args=parser.parse_args()
+    if args.window_centres:
+        args.modes += [f'window@{centre}' for centre in args.window_centres]
     experiment(args.database,args.initial_solution,args.output,args.seeds,args.seconds,args.modes,args.operators)
 
 

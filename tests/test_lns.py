@@ -9,11 +9,12 @@ import unittest
 from unittest.mock import patch
 
 from lns import (OPERATORS, RepairWorkspace, empty_operator_stats, operator_weights,
-                 select_operator, route_arrival)
+                 select_operator, route_arrival, arrival_state, select_window)
 from official_validation import OfficialEvaluator
 from test_solver import ROOT, test_directory
 from warm_start import WarmSearch
 from wormhole_solver import Problem, Network, evaluate
+from parallel_search import LocalValidator
 
 
 class MidRandom(random.Random):
@@ -50,6 +51,125 @@ def small_fleet():
                 array.array('f', [e[2] for e in edges]), array.array('f', [e[3] for e in edges]),
                 [[1], [2]], array.array('f', [0, 0]), 5, 4, 1.)
     return p, [[1, 3, 5], [2, 4, 5]]
+
+
+def shifted_fleet():
+    # Moving either ship alone cannot improve a feasible fleet. Moving both
+    # permits a more expensive first route but lowers the maximum variance.
+    edges = [(1, 3, -.3999, .0175), (3, 9, 0., .0175),
+             (1, 5, -.5, .015), (5, 9, 0., .015),
+             (2, 4, .5999, .01), (4, 9, 0., .01),
+             (2, 6, .5, .02), (6, 9, 0., .02)]
+    edges.sort()
+    p = Problem(array.array('i', [e[0] for e in edges]), array.array('i', [e[1] for e in edges]),
+                array.array('f', [e[2] for e in edges]), array.array('f', [e[3] for e in edges]),
+                [[1], [2]], array.array('f', [0, 0]), 9, 4, 1.)
+    return p, [[1, 5, 9], [2, 6, 9]], [[1, 3, 9], [2, 4, 9]]
+
+
+class ArrivalWindowTests(unittest.TestCase):
+    def test_joint_shift_reuses_routes_and_allows_boundary_cost_increase(self):
+        p, paths, alternative = shifted_fleet()
+        n = Network(p)
+        for mode in ('local', 'lns'):
+            search = WarmSearch(p, n, LocalValidator(), p.encode(paths), search_mode=mode,
+                                arrival_strategy='adaptive', arrival_centre=.1)
+            before = search.report
+            bank = search.state['arrival_search']
+            RepairWorkspace(n).remember_routes(bank, alternative)
+            search.step(lambda: None)
+            self.assertEqual(search.report['paths'], alternative)
+            self.assertGreater(search.report['ship_variances'][0], before['ship_variances'][0])
+            self.assertLess(search.report['fitness'][0], before['fitness'][0])
+            self.assertTrue(search.report['feasible'])
+            self.assertEqual(search.state['arrival_search']['windows'][0]['accepted'], 1)
+
+    def test_segment_can_repair_into_new_window_with_fleet_cost_ceiling(self):
+        p, paths, alternative = shifted_fleet()
+        n = Network(p)
+        workspace = RepairWorkspace(n)
+        report = evaluate(p, p.encode(paths), n)
+        fleets, _ = workspace.repair_segment(paths, report, 0, 2, MidRandom(), lambda: None,
+                                             bounds=(-.4, .6), cost_ceiling=.04)
+        self.assertTrue(any(f[0] == alternative[0] for f in fleets))
+        # The original cheaper-only repair cannot generate that boundary move.
+        fleets, _ = workspace.repair_segment(paths, report, 0, 2, MidRandom(), lambda: None)
+        self.assertFalse(any(f[0] == alternative[0] for f in fleets))
+
+    def test_coarse_coverage_refines_and_cools_down_failures(self):
+        p, paths, _ = shifted_fleet()
+        report = evaluate(p, p.encode(paths))
+        state = arrival_state(p, report)
+        rng = random.Random(42)
+        centres = []
+        for _ in range(40):
+            record = select_window(state, p, report, rng)
+            centres.append(record['centre'])
+            record['visits'] += 1
+            record['failures'] += 1
+            record['cooldown'] = state['trials']+8
+            if abs(record['centre']) < .01:
+                record['best_score'] = 390.
+            state['trials'] += 1
+        self.assertIn(-.5, centres)
+        self.assertIn(.5, centres)
+        self.assertTrue(any(0 < abs(c) < .01 for c in centres))
+        self.assertLessEqual(len(state['windows']), 33)
+        far = next(r for r in state['windows'] if r['centre'] == .5)
+        self.assertLess(far['visits'], 8)
+
+    def test_interruption_rolls_back_sampler_archive_and_random_state(self):
+        p, paths, _ = shifted_fleet()
+        search = WarmSearch(p, Network(p), LocalValidator(), p.encode(paths),
+                            arrival_strategy='adaptive')
+        before = deepcopy(search.state)
+        with self.assertRaises(TimeoutError):
+            search.step(lambda: (_ for _ in ()).throw(TimeoutError()))
+        for key in ('chromosome', 'rng_state', 'arrival_search', 'iterations'):
+            self.assertEqual(search.state[key], before[key])
+
+    def test_checkpoint_restores_archive_and_fixed_window(self):
+        p, paths, alternative = shifted_fleet()
+        n = Network(p)
+        search = WarmSearch(p, n, LocalValidator(), p.encode(paths),
+                            arrival_strategy='adaptive', arrival_centre=.1)
+        RepairWorkspace(n).remember_routes(search.state['arrival_search'], alternative)
+        state = json.loads(json.dumps(search.snapshot(0.)))
+        resumed = WarmSearch(p, n, LocalValidator(), state['chromosome'], state=state)
+        self.assertEqual(resumed.state['arrival_search'], state['arrival_search'])
+        resumed.step(lambda: None)
+        self.assertEqual(resumed.report['paths'], alternative)
+        self.assertNotIn('routes', resumed.snapshot(1.)['report']['arrival_search'])
+
+    def test_far_window_is_screened_without_running_a_beam(self):
+        p, paths, _ = shifted_fleet()
+        search = WarmSearch(p, Network(p), LocalValidator(), p.encode(paths),
+                            arrival_strategy='adaptive', arrival_centre=100.)
+        with patch.object(RepairWorkspace, 'repair_segment', side_effect=AssertionError('wasted beam')):
+            search.step(lambda: None)
+        self.assertEqual(search.state['chromosome'], p.encode(paths))
+        self.assertEqual(search.state['arrival_search']['windows'][0]['skipped'], 1)
+
+    def test_corrupt_route_archive_is_rejected_on_resume(self):
+        p, paths, alternative = shifted_fleet()
+        n = Network(p)
+        search = WarmSearch(p, n, LocalValidator(), p.encode(paths), arrival_strategy='adaptive')
+        RepairWorkspace(n).remember_routes(search.state['arrival_search'], alternative)
+        state = deepcopy(search.snapshot(0.))
+        state['arrival_search']['routes'][0][0]['cost'] = 0.
+        with self.assertRaisesRegex(ValueError, 'arrival search checkpoint'):
+            WarmSearch(p, n, LocalValidator(), state['chromosome'], state=state)
+
+    def test_per_window_timeout_keeps_fleet_and_records_failed_probe(self):
+        from lns import WindowTimeout
+        p, paths, _ = shifted_fleet()
+        search = WarmSearch(p, Network(p), LocalValidator(), p.encode(paths), arrival_strategy='adaptive')
+        with patch('lns._improve_route', side_effect=WindowTimeout):
+            search.step(lambda: None)
+        self.assertEqual(search.state['chromosome'], p.encode(paths))
+        record = search.state['arrival_search']['windows'][0]
+        self.assertEqual(record['timeouts'], 1)
+        self.assertEqual(record['failures'], 1)
 
 
 class RepairTests(unittest.TestCase):
@@ -167,6 +287,22 @@ class LNSIntegrationTests(unittest.TestCase):
     def search(self, operators=None):
         return WarmSearch(self.p, self.network, self.validator, self.p.encode(self.paths),
                           search_mode='lns', operators=operators)
+
+    def test_joint_arrival_improvement_is_accepted_by_official_evaluator(self):
+        import numpy as np
+        p, paths, alternative = shifted_fleet()
+        np.savez(self.database, edges=np.array(list(zip(p.sources, p.targets)), dtype=np.int32),
+                 meanvar=np.array(list(zip(p.means, p.variances))), origins=np.array(p.origins, dtype=np.int32),
+                 delays=np.array(p.delays), destination=np.array(p.destination),
+                 jump_limit=np.array(p.jump_limit), window=np.array(p.window))
+        validator = OfficialEvaluator(self.database, n_ships=2)
+        search = WarmSearch(p, Network(p), validator, p.encode(paths), search_mode='lns',
+                            arrival_strategy='adaptive', arrival_centre=.1)
+        RepairWorkspace(search.network).remember_routes(search.state['arrival_search'], alternative)
+        search.step(lambda: None)
+        self.assertEqual(search.report['paths'], alternative)
+        self.assertLess(search.report['fitness'][0], 400.)
+        validator.validate(search.state['chromosome'], search.report)
 
     def test_all_operators_supported_and_incumbent_remains_officially_feasible(self):
         for name in OPERATORS:

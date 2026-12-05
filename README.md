@@ -33,10 +33,10 @@ revalidated with the supplied official ESA evaluator on 2026-12-05:
 
 | Check | Result |
 | --- | --- |
-| Objective (lower is better) | 341.5934251552244 |
+| Objective (lower is better) | 318.7062928282103 |
 | Invalid origins / paths | 0 / 0 |
-| Arrival spread | 0.9999534487724304 (limit: 1) |
-| Maximum jumps per ship | 337 (limit: 500) |
+| Arrival spread | 0.9999210834503174 (limit: 1) |
+| Maximum jumps per ship | 351 (limit: 500) |
 
 | File | Contents |
 | --- | --- |
@@ -79,6 +79,39 @@ Warm-start reconstructs the loaded routes and retains their fleet as its incumbe
 The loaded solution, every exported incumbent, and the final solution are checked with the supplied official ESA evaluator. Single-worker search also checks each accepted move immediately. Independent workers use the exact fleet evaluator locally; the coordinator checks each received incumbent with ESA before checkpointing it, including incumbents from workers that do not win. An invalid or malformed input fails before creating a checkpoint or exporting a solution. Every exported incumbent is feasible and has an official objective no greater than the solution loaded for that invocation. External input files and aliases of permanent result files remain protected. Loading `results/solution.npy` into `results/` is supported; only a strictly better official objective is saved there.
 
 `--max-runtime` is the **optimization budget in seconds**; warm-start defaults to 60 seconds. Database loading, graph construction, initial ESA validation and final ESA validation/export are additional work. The official NetworkX graph is loaded once per invocation and can take substantial time and memory on this two-million-edge instance. Search uses cooperative deadline checks and may finish a short validation or filesystem operation after its deadline. A budget of zero validates the loaded solution without editing routes; an existing equal or better permanent result stays unchanged. The original multistart mode also accepts the limit and returns its best complete feasible fleet; if none has been found, it exits without a solution. `--restarts` and `--attempts` configure the original multistart mode only.
+
+## Adaptive arrival-time windows
+
+Enable joint window and route optimization with either local warm search or LNS:
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --arrival-strategy adaptive --max-runtime 600
+.venv/Scripts/python.exe wormhole_solver.py --arrival-strategy adaptive --search-mode lns --max-runtime 600
+```
+
+The challenge's window width stays fixed. The new search explores its centre,
+starting with coarse offsets, refining near promising centres, and reducing work
+on unsuccessful windows. It reuses a bounded archive of route alternatives,
+including routes from rejected proposals. Boundary ships and a bottleneck can
+change together; one ship may become more expensive if the complete fleet improves.
+The exact fleet evaluator and official ESA validator still decide acceptance.
+
+Window work targets 12% of search time after one initial probe, with a cooperative
+0.15-second repair limit per probe. At most four ships change in a window trial.
+These limits and failure cooldowns control cost; they do not prove other windows
+are infeasible. The previous implementation remains available with
+`--arrival-strategy off`, the default for a new run. Resume retains its saved setting;
+pass `--arrival-strategy adaptive` to migrate an older checkpoint.
+
+`--arrival-centre C --arrival-strategy adaptive` targets one fixed centre for
+diagnosis. It constrains proposals, not the fallback incumbent: if no improvement
+is found there, the original feasible solution remains. Reports record per-window
+scores, visits, repairs, reuse, skips and time; checkpoints also retain the route
+archive and sampler state. See [ARRIVAL_OPTIMIZATION.md](ARRIVAL_OPTIMIZATION.md)
+for the analysis, equal-budget benchmark and limits of the window comparison.
+Across five 30-second seeds, adaptive local search won 3/5 comparisons and adaptive
+LNS won 2/5, with the remaining runs tied. The best officially validated score was
+**318.7062928282103**, now in `results/`.
 
 ## Adaptive Large Neighborhood Search (LNS)
 
@@ -195,8 +228,9 @@ The earlier warm-start verification run passed **35 automated tests** with the o
 
 ## Retained results and cleanup
 
-`results/` contains the best existing feasible solution and the original winning
-adaptive checkpoint (seed 1, 4,255 trials). The redundant `results-lns-best/`,
+`results/` contains the best officially feasible solution and its adaptive checkpoint.
+The current winner is from the arrival-window study (LNS, seed 13, objective
+318.7062928282103); the previous Kaggle incumbent is preserved in Git history. The redundant `results-lns-best/`,
 `results-performance-best/` and raw benchmark directory were removed only after
 checking the consolidated NPY, submission, checkpoint and report against the official
 evaluator. Temporary results, benchmarks, caches and atomic-write files are ignored
@@ -242,7 +276,7 @@ On Kaggle/Linux, run from an importable script with the usual `if __name__ == '_
 python /kaggle/input/YOUR_DATASET/wormhole_solver.py \
   --database '/kaggle/input/YOUR_DATASET/database (1).npz' \
   --initial-solution /kaggle/input/YOUR_DATASET/results/solution.npy \
-  --search-mode lns --workers 2 --seed 42 --max-runtime 300 \
+  --search-mode lns --arrival-strategy adaptive --workers 1 --seed 42 --max-runtime 300 \
   --graph-cache /kaggle/working/wormhole-graph-cache \
   --output /kaggle/working/results
 ```

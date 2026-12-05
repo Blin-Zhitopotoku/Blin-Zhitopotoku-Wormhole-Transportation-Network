@@ -24,6 +24,91 @@ DEFAULT_OPERATORS = ('local', 'segment-5', 'segment-10', 'segment-20')
 NOMINAL_COST = dict(zip(OPERATORS, (1., 1., 1.5, 3., 6., 35., 70.)))
 
 
+def arrival_state(problem, report, centre=None):
+    fixed = centre
+    centre = (min(report['arrivals'])+max(report['arrivals']))/2 if centre is None else centre
+    return dict(anchor=centre, fixed=fixed,
+                trials=0, level=0, windows=[], routes=[[] for _ in range(problem.n_ships)])
+
+
+def select_window(state, problem, report, rng):
+    """Coarse coverage, dyadic local refinement, then success-biased revisits.
+
+    Failed finite beam searches are evidence for cooldown, never certificates
+    that a time interval is infeasible. All centres refer to full-width windows.
+    """
+    width = problem.window
+    anchor = state['anchor']
+    records = state['windows']
+    def add(centre):
+        if not any(abs(r['centre']-centre) < width/4096 for r in records):
+            records.append(dict(centre=centre, visits=0, feasible=0, best_score=None,
+                accepted=0, failures=0, cooldown=0, skipped=0, reused=0, repaired=0, timeouts=0, seconds=0.))
+    if state['fixed'] is not None:
+        add(state['fixed'])
+        return records[0]
+    if not records:
+        for offset in (0., -.25, .25, -.5, .5):
+            add(anchor+offset*width)
+    if state['trials'] and state['trials'] % 4 == 0:
+        promising = sorted(records, key=lambda r: (r['best_score'] is None,
+            r['best_score'] if r['best_score'] is not None else math.inf, abs(r['centre']-anchor)))
+        centre = promising[0]['centre']
+        step = width/max(4., 4.*2**min(state['level'], 7))
+        state['level'] += 1
+        for offset in (-step, step):
+            add(centre+offset)
+        # Also try the current fleet's centre as routes evolve.
+        add((min(report['arrivals'])+max(report['arrivals']))/2)
+        if len(records) > 33:
+            records.sort(key=lambda r: (r['best_score'] is None, r['best_score'] or math.inf, -r['visits']))
+            del records[33:]
+    unseen = [r for r in records if not r['visits']]
+    if unseen:
+        return unseen[0]
+    eligible = [r for r in records if r['cooldown'] <= state['trials']] or records
+    if state['trials'] % 5 == 0:
+        return min(eligible, key=lambda r: r['visits'])
+    score = report['fitness'][0]
+    def priority(r):
+        observed = r['best_score'] if r['best_score'] is not None else score*1.05
+        return (observed + score*.02*r['failures']/max(1, r['visits'])
+                - score*.02*math.sqrt(math.log(state['trials']+1)/max(1, r['visits'])))
+    return min(eligible, key=lambda r: (priority(r), rng.random()))
+
+
+def validate_arrival_state(state, problem, network):
+    """Validate archived route data before a resumed search uses its costs."""
+    try:
+        if (not math.isfinite(state['anchor']) or len(state['routes']) != problem.n_ships
+                or len(state['windows']) > 33
+                or any(type(state[k]) is not int or state[k] < 0 for k in ('trials', 'level'))
+                or state['fixed'] is not None and not math.isfinite(state['fixed'])):
+            raise ValueError
+        for record in state['windows']:
+            if (not math.isfinite(record['centre'])
+                    or any(type(record[k]) is not int or record[k] < 0 for k in
+                           ('visits', 'feasible', 'accepted', 'failures', 'cooldown', 'skipped', 'reused', 'repaired', 'timeouts'))
+                    or not math.isfinite(record['seconds']) or record['seconds'] < 0
+                    or record['best_score'] is not None and (not math.isfinite(record['best_score']) or record['best_score'] < 0)):
+                raise ValueError
+        for ship, bank in enumerate(state['routes']):
+            if len(bank) > 12:
+                raise ValueError
+            for route in bank:
+                path = route['path']
+                if (not path or path[0] not in problem.origins[ship] or path[-1] != problem.destination
+                        or len(path)-1 > problem.jump_limit
+                        or any(type(node) is not int or not 1 <= node <= problem.n_nodes for node in path)
+                        or any(network.edge(a, b) is None for a, b in zip(path, path[1:]))
+                        or route['arrival'] != route_arrival(network, ship, path)
+                        or route['cost'] != route_statistics(network, path)[1]
+                        or route['bucket'] != round((route['arrival']-state['anchor'])/(problem.window/128))):
+                    raise ValueError
+    except (KeyError, TypeError, OverflowError, ValueError, IndexError) as exc:
+        raise ValueError('Invalid arrival search checkpoint.') from exc
+
+
 def empty_operator_stats():
     return dict(calls=0, generated=0, evaluated=0, feasible=0, accepted=0,
                 primary=0, secondary=0, arrival_rejected=0, invalid_rejected=0,
@@ -191,7 +276,7 @@ class RepairWorkspace:
         return [(node, [node]+path if reverse else path+[node], mean, cost)
                 for _, node, path, mean, cost in best]
 
-    def repair_segment(self, paths, report, ship, size, rng, poll):
+    def repair_segment(self, paths, report, ship, size, rng, poll, *, bounds=None, cost_ceiling=None):
         n, p = self.network, self.network.problem
         original = paths[ship]
         if len(original)-1 < size:
@@ -200,9 +285,12 @@ class RepairWorkspace:
         end = start+size
         corridor = original[start:end+1]
         old_mean, old_cost = self.statistics(corridor)
+        budget = old_cost if cost_ceiling is None else old_cost+cost_ceiling-self.statistics(original)[1]
         others = [arrival for i, arrival in enumerate(report['arrivals']) if i != ship]
         lower = max(others)-p.window if others else -math.inf
         upper = min(others)+p.window if others else math.inf
+        if bounds is not None:
+            lower, upper = bounds
         # This tolerance affects proposals only. Exact float32 arrival checks
         # below and complete ESA validation remain mandatory.
         tolerance = max(1e-6, abs(report['arrivals'][ship])*2e-6)
@@ -218,9 +306,9 @@ class RepairWorkspace:
         forward_depth = (hops-1)//2
         reverse_depth = hops-1-forward_depth
         forward = self._beam(corridor[0], forward_depth, hops, mean_lower, mean_upper,
-                             old_mean, old_cost, forbidden, corridor, False, rng, poll)
+                             old_mean, budget, forbidden, corridor, False, rng, poll)
         reverse = self._beam(corridor[-1], reverse_depth, hops, mean_lower, mean_upper,
-                             old_mean, old_cost, forbidden, corridor, True, rng, poll)
+                             old_mean, budget, forbidden, corridor, True, rng, poll)
         proposals = []
         for node, prefix, mean, cost in forward:
             poll()
@@ -230,7 +318,7 @@ class RepairWorkspace:
                     continue
                 total_cost = cost+tail_cost+p.variances[edge]
                 total_mean = mean+tail_mean+p.means[edge]
-                if total_cost >= old_cost or not mean_lower <= total_mean <= mean_upper:
+                if total_cost >= budget or not mean_lower <= total_mean <= mean_upper:
                     continue
                 if set(prefix).intersection(suffix):
                     continue
@@ -242,6 +330,110 @@ class RepairWorkspace:
                 proposals.append((total_cost, fleet))
         proposals.sort(key=lambda item: item[0])
         return [fleet for _, fleet in proposals[:8]], dict(destroyed_edges=size, ships_repaired=1)
+
+    def remember_routes(self, state, paths):
+        """Bounded archive of real routes, including alternatives from rejected fleets."""
+        width = self.network.problem.window
+        for ship, path in enumerate(paths):
+            arrival, cost = self.arrival(ship, path), self.statistics(path)[1]
+            bucket = round((arrival-state['anchor'])/(width/128))
+            bank = state['routes'][ship]
+            entry = dict(arrival=arrival, cost=cost, bucket=bucket, path=path.copy())
+            previous = next((r for r in bank if r['bucket'] == bucket), None)
+            if previous is None or cost < previous['cost']:
+                if previous is not None:
+                    bank.remove(previous)
+                bank.append(entry)
+                if len(bank) > 12:
+                    bank.pop(0)
+
+    def repair_window(self, paths, report, ship, rng, poll, state):
+        """Reuse most routes and jointly reconnect boundary/bottleneck ships.
+
+        Intermediate routes may cost more than their old routes, but stay below
+        the fleet's current maximum variance. Only the complete fleet can commit.
+        """
+        p, n = self.network.problem, self.network
+        state = deepcopy(state)
+        self.remember_routes(state, paths)
+        record = select_window(state, p, report, rng)
+        started = time.perf_counter()
+        # No suffix-tree rebuilds: a failed interval gets at most 0.15s of repair.
+        deadline = started+.15
+        def bounded_poll():
+            poll()
+            if time.perf_counter() >= deadline:
+                raise WindowTimeout
+        margin = min(p.window*1e-6, 1e-6)
+        lower, upper = record['centre']-p.window/2+margin, record['centre']+p.window/2-margin
+        outside = [i for i, a in enumerate(report['arrivals']) if not lower <= a <= upper]
+        removed = set(outside+[ship])
+        info = dict(destroyed_edges=0, ships_repaired=0, arrival_state=state,
+                    arrival_record=record, window_timeout=False)
+        fleets = []
+        try:
+            # Repair is deliberately bounded; this is work screening, not a
+            # mathematical infeasibility or objective lower-bound certificate.
+            gap = max((max(lower-report['arrivals'][i], report['arrivals'][i]-upper, 0.) for i in outside), default=0.)
+            if len(removed) > 4 or gap > 40*max(abs(self.mean_min), abs(self.mean_max)):
+                record['skipped'] += 1
+                return [], info
+            fleet = paths.copy()
+            ceiling = max(report['ship_variances'])
+            blocked = blocked_except(p, paths, removed)
+            # Boundary repairs first; a slightly more expensive boundary route
+            # can unlock a lower minimax cost for another ship.
+            order = sorted(removed, key=lambda i: (i not in outside, -report['ship_variances'][i]))
+            for selected in order:
+                bounded_poll()
+                original = fleet[selected]
+                options = [r['path'] for r in state['routes'][selected]
+                    if lower <= r['arrival'] <= upper and r['cost'] <= ceiling
+                    and not any(blocked[node] for node in r['path'][:-1])]
+                reused_paths = {tuple(path) for path in options}
+                candidate = min(options, key=lambda path: self.statistics(path)[1]) if options else None
+                polished = _improve_route(original, n.indptr, p.targets, p.means, p.variances,
+                    p.delays[selected], lower, upper, blocked, poll=bounded_poll)
+                if lower <= self.arrival(selected, polished) <= upper and self.statistics(polished)[1] <= ceiling:
+                    if candidate is None or self.statistics(polished)[1] < self.statistics(candidate)[1]:
+                        candidate = polished
+                # Focus beam work on a few random incumbent segments. Time and
+                # non-improvement cooldown prevent repeated expensive failures.
+                for size in (min(3, len(original)-1), 5, 10, 20):
+                    if size < 2:
+                        continue
+                    if len(original)-1 < size:
+                        continue
+                    info['destroyed_edges'] += size
+                    proposals, _ = self.repair_segment(fleet, report, selected, size, rng, bounded_poll,
+                        bounds=(lower, upper), cost_ceiling=ceiling)
+                    for proposal in proposals:
+                        self.remember_routes(state, proposal)
+                        route = proposal[selected]
+                        if candidate is None or self.statistics(route)[1] < self.statistics(candidate)[1]:
+                            candidate = route
+                    if candidate is not None and candidate != original:
+                        break
+                if candidate is None:
+                    return [], info
+                record['reused'] += int(tuple(candidate) in reused_paths)
+                record['repaired'] += int(candidate != original)
+                fleet[selected] = candidate
+                info['ships_repaired'] += 1
+                self.remember_routes(state, fleet)
+                for node in candidate[:-1]:
+                    blocked[node] = True
+            if all(lower <= self.arrival(i, route) <= upper for i, route in enumerate(fleet)):
+                fleets = [fleet]
+            return fleets, info
+        except WindowTimeout:
+            info['window_timeout'] = True
+            record['timeouts'] += 1
+            return [], info
+        finally:
+            record['seconds'] += time.perf_counter()-started
+            record['visits'] += 1
+            state['trials'] += 1
 
     def _whole(self, ship, blocked, lower, upper, rng, poll):
         n, p = self.network, self.network.problem
@@ -328,7 +520,11 @@ class RepairWorkspace:
         return fleets, dict(destroyed_edges=0, ships_repaired=1)
 
 
-def step(search, poll):
+class WindowTimeout(Exception):
+    """The per-window work allowance expired, not the invocation deadline."""
+
+
+def step(search, poll, arrival_only=False):
     """One atomic adaptive LNS trial; all acceptance uses the full fleet."""
     import random
     from warm_start import tuple_state
@@ -339,11 +535,11 @@ def step(search, poll):
     policy = search.state['ship_policy']
     ship = select_ship(search.report['ship_variances'], selections, search.state['iterations'], policy)
     stats = deepcopy(search.state['operator_stats'])
-    operators = [name for name in search.state['lns_operators']
+    operators = [name for name in search.state.get('lns_operators', DEFAULT_OPERATORS)
                  if not name.startswith('segment-') or len(search.report['paths'][ship])-1 >= int(name.split('-')[1])]
     if not operators:
         operators = ['local']
-    operator = select_operator(stats, operators, rng)
+    operator = 'arrival-window' if arrival_only else select_operator(stats, operators, rng)
     started = time.perf_counter()
     record = stats[operator]
     try:
@@ -352,18 +548,30 @@ def step(search, poll):
         if workspace is None:
             workspace = RepairWorkspace(search.network, backend=search.backend)
             search._repair_workspace = workspace
-        fleets, info = workspace.propose(operator, search.report['paths'], search.report, ship,
-                                         rng, poll, record['calls'])
+        if arrival_only:
+            fleets, info = workspace.repair_window(search.report['paths'], search.report, ship,
+                rng, poll, search.state['arrival_search'])
+        else:
+            fleets, info = workspace.propose(operator, search.report['paths'], search.report, ship,
+                                             rng, poll, record['calls'])
         counters = dict(search.state['diagnostics'])
         counters['trials'] += 1
         counters['generated'] += len(fleets)
         record['generated'] += len(fleets)
         best_vector, best_report = search.state['chromosome'], search.report
+        window_scores = []
+        archived = None
         for fleet in fleets:
             poll()
             if fleet == search.report['paths']:
                 counters['unchanged'] += 1
+                if arrival_only:
+                    window_scores.append(search.report['fitness'][0])
                 continue
+            if not arrival_only and search.state.get('arrival_strategy') == 'adaptive':
+                if archived is None:
+                    archived = deepcopy(search.state['arrival_search'])
+                workspace.remember_routes(archived, fleet)
             report = search.candidate_report(fleet)
             counters['evaluated'] += 1
             record['evaluated'] += 1
@@ -376,6 +584,7 @@ def step(search, poll):
                 counters['individual_improvements_arrival_rejected'] += int(individual)
                 record['arrival_rejected'] += 1
             elif report['feasible']:
+                window_scores.append(report['fitness'][0])
                 record['feasible'] += 1
                 counters['individual_improvements_without_global_gain'] += int(individual and report['fitness'][0] >= search.report['fitness'][0])
                 counters['feasible_primary_candidates'] += int(report['fitness'][0] < search.report['fitness'][0])
@@ -425,3 +634,15 @@ def step(search, poll):
         iterations=search.state['iterations']+1, rng_state=rng.getstate(),
         ship_selections=selections, ship_acceptances=acceptances, objective_ship_counts=objective_counts,
         diagnostics=counters, operator_stats=stats), best_report
+    if arrival_only:
+        window = info['arrival_record']
+        window['feasible'] += len(window_scores)
+        if window_scores:
+            score = min(window_scores)
+            window['best_score'] = score if window['best_score'] is None else min(score, window['best_score'])
+        window['accepted'] += int(accepted)
+        window['failures'] += int(not accepted)
+        window['cooldown'] = info['arrival_state']['trials'] + (0 if accepted else min(64, 2**min(6, window['failures'])))
+        search.state['arrival_search'] = info['arrival_state']
+    elif archived is not None:
+        search.state['arrival_search'] = archived
