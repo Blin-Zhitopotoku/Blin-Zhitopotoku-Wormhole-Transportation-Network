@@ -1,0 +1,81 @@
+{
+  "seed": 8,
+  "mode": "round-robin",
+  "budget_seconds": 20.0,
+  "feasible": true,
+  "generated": 278,
+  "accepted": 5,
+  "rejected": 273,
+  "aborted_trial": true,
+  "elapsed_seconds": 20.0000485999999,
+  "trials": 7958,
+  "evaluated": 266,
+  "unchanged": 12,
+  "arrival_rejected": 261,
+  "path_rejected": 0,
+  "rejected_other": 0,
+  "accepted_primary": 1,
+  "accepted_plateau": 4,
+  "individual_improvements_without_global_gain": 4,
+  "individual_improvements_arrival_rejected": 261,
+  "feasible_primary_candidates": 1,
+  "ship_selections": [
+    664,
+    663,
+    663,
+    663,
+    663,
+    663,
+    663,
+    663,
+    663,
+    663,
+    663,
+    664
+  ],
+  "ship_acceptances": [
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    2,
+    0,
+    2
+  ],
+  "objective_ship_counts": [
+    7958,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "stage_seconds": {
+    "local_polish": 0.04988760000105685,
+    "reconnections": 16.807345900036125,
+    "candidate_evaluation": 1.6545589000097607,
+    "official_candidate_validation": 0.08011439999972936
+  },
+  "fitness": [
+    429.614293279883,
+    0.0,
+    0.0,
+    -7.557868957519531e-05
+  ],
+  "objective": 429.614293279883,
+  "objective_ships": [
+    1
+  ],
+  "solution_path": "C:\\Users\\blinz\\Documents\\GitHub\\Blin-Zhitopotoku-Wormhole-Transportation-Network\\benchmark-bottlenecks\\seed-08\\round-robin\\solution.npy"
+}
