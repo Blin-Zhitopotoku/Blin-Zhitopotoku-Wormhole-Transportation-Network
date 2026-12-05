@@ -9,3 +9,6 @@ __pycache__/
 
 # Generated optimization runs
 /results-*/
+
+# Shared graph and local performance environments
+/.performance-cache/

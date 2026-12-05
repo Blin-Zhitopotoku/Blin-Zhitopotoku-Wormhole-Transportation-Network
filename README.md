@@ -62,7 +62,7 @@ $env:MPLCONFIGDIR = Join-Path (Get-Location) '.matplotlib-cache'
 
 Warm-start reconstructs the loaded routes and retains their fleet as its incumbent. It first tries local route improvements within the arrival interval permitted by the other ships, then proposes randomized short segment reconnections with a bounded beam. New warm searches prioritize the ships within 5% of the largest current variance, share work fairly among those near bottlenecks, and spend every tenth trial exploring an underserved ship. They check the complete fleet before accepting a move. It does not invoke the original from-scratch constructor. On minimax plateaus it can improve secondary ship costs while keeping the primary objective unchanged.
 
-The loaded solution, every accepted candidate, and the final solution are checked with the supplied official ESA evaluator. An invalid or malformed input fails before creating a checkpoint or exporting a solution. Every exported incumbent is feasible and has an official objective no greater than the solution loaded for that invocation. The original input file and the repository's `results/` files are protected, including file aliases. To start from a previous NPY while keeping it intact, choose a different, fresh output directory.
+The loaded solution, every exported incumbent, and the final solution are checked with the supplied official ESA evaluator. Single-worker search also checks each accepted move immediately. Independent workers use the exact fleet evaluator locally; the coordinator checks each received incumbent with ESA before checkpointing it, including incumbents from workers that do not win. An invalid or malformed input fails before creating a checkpoint or exporting a solution. Every exported incumbent is feasible and has an official objective no greater than the solution loaded for that invocation. The original input file and the repository's `results/` files are protected, including file aliases. To start from a previous NPY while keeping it intact, choose a different, fresh output directory.
 
 `--max-runtime` is the **optimization budget in seconds**; warm-start defaults to 60 seconds. Database loading, graph construction, initial ESA validation and final ESA validation/export are additional work. The official NetworkX graph is loaded once per invocation and can take substantial time and memory on this two-million-edge instance. Search uses cooperative deadline checks and may finish a short validation or filesystem operation after its deadline. A budget of zero validates and checkpoints the loaded solution without editing routes. The original multistart mode also accepts the limit and returns its best complete feasible fleet; if none has been found, it exits without a solution. `--restarts` and `--attempts` configure the original multistart mode only.
 
@@ -111,9 +111,9 @@ The benchmark tool archives source text/hashes and environment, preserves every 
 
 Both evaluation arms start from the same fixed feasible solution and receive equal search budgets. Graph/evaluator setup and final checks are extra; candidate validation and checkpoint writes count against search time. Short cooperative deadline overruns are recorded. See [LNS_OPTIMIZATION.md](LNS_OPTIMIZATION.md) for the algorithm investigation, operator evidence and completed benchmark results.
 
-The independent comparison used **10 held-out seeds, 30 seconds per arm**. LNS won **10/10** pairs: mean objective **407.726685** versus **426.319380** for the previous bottleneck optimizer. The best new score is **393.8633483630838**, independently ESA-verified. **69 tests passed**, and existing solution artifacts were preserved. Timings include small cooperative overruns; a completed checkpoint was recovered after one Windows final-export error, with provenance documented in the report.
+The independent comparison used **10 held-out seeds, 30 seconds per arm**. LNS won **10/10** pairs: mean objective **407.726685** versus **426.319380** for the previous bottleneck optimizer. That study's best score was **393.8633483630838**, independently ESA-verified. **69 tests passed at that stage**, and existing solution artifacts were preserved. Timings include small cooperative overruns; a completed checkpoint was recovered after one Windows final-export error, with provenance documented in the report.
 
-The retained best and its adaptive state are in `results-lns-best/`:
+The retained LNS-study best and its adaptive state remain in `results-lns-best/`:
 
 ```powershell
 .venv/Scripts/python.exe wormhole_solver.py --resume results-lns-best/checkpoint.json --max-runtime 600 --output results-lns-next
@@ -178,6 +178,56 @@ The earlier warm-start verification run passed **35 automated tests** with the o
 ```powershell
 .venv/Scripts/python.exe wormhole_solver.py --resume results-warm-verified/checkpoint.json --max-runtime 600
 ```
+
+## Performance and independent workers
+
+Warm-start and LNS now use NumPy label expansion, bounded route caches and incremental full-fleet evaluation by default. They preserve float32 arrival rounding, chronological shared-node penalties and the minimax objective. The reference backend remains available for comparisons; the original multistart solver remains dependency-free.
+
+```powershell
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution results-lns-best/solution.npy --search-mode lns --workers 2 --seed 42 --max-runtime 300 --output results-parallel
+.venv/Scripts/python.exe wormhole_solver.py --resume results-parallel/checkpoint.json --max-runtime 300
+```
+
+`--workers` defaults to **1**. More workers increase CPU consumption and may give a worse final score than one worker under the same wall-clock budget. Use the measurements in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md) to choose a worker count. Workers optimize independently from the same incumbent; the coordinator retains the best feasible fleet using the objective followed by the sorted variance vector. It loads the official NetworkX evaluator once. Workers share a read-only, memory-mapped CSR graph and never construct their own NetworkX graphs.
+
+The final five-seed study measured **4.28×** more feasible evaluations per second for the optimized single worker, with mean objective **357.146945** versus **380.822028** for the equal-budget reference. Four workers evaluated more candidates but produced worse scores than one optimized worker on those five seeds. The best feasible result across the 20/30-second studies, **341.5934251552244**, is separately ESA-verified in `results-performance-best/`; the earlier `results-lns-best/` incumbent remains intact. **88 tests pass on Windows and Ubuntu/Linux.** Worker native numerical thread pools are limited to one thread to avoid unused memory reservations; the coordinator's environment is restored after spawning.
+
+| Argument | Meaning |
+| --- | --- |
+| `--workers N` | Number of independent warm-start workers; resume restores the saved count when omitted |
+| `--seed S` | Base seed; worker zero keeps this stream and other streams use stable SHA-256-derived seeds |
+| `--worker-seeds S1 S2 ...` | Supply exactly one distinct integer seed per worker; actual seeds are recorded in checkpoints/reports |
+| `--backend optimized` | NumPy expansion plus exact incremental evaluation, with Python fallback if NumPy is unavailable |
+| `--backend python` | Lazy path construction and incremental evaluation without NumPy expansion |
+| `--backend reference` | Original eager Python expansion and complete evaluation of each candidate fleet |
+| `--graph-cache DIR` | Writable shared graph cache, default `.performance-cache/graphs` beside the scripts |
+
+These options apply to warm-start/resume mode. The graph cache is keyed by database SHA-256 and format/byte order, checked for corruption, and safe to reuse between runs. It contains generated data and is ignored by Git. An incompatible or corrupted cache fails explicitly; choose a fresh cache directory to rebuild it.
+
+Parallel checkpoints preserve **every** worker's routes, random state and adaptive operator history. Resume requires the saved worker count and seeds. To change the portfolio size or seeds, start a fresh run from its exported `solution.npy`. A computational budget of zero still validates and exports the incumbent. Ctrl-C requests cooperative worker checkpoints. Abrupt process death can lose work since the last completed checkpoint, while leaving its verified solution resumable. Worker failures are reported rather than treated as a successful search.
+
+Seeds reproduce streams and fixed-trial runs. Wall-clock limits can stop at different trial counts because of operating-system scheduling. Programmatic `run_warm_start(..., max_iterations=N)` applies the limit **per worker** and is useful for exact reproducibility checks. Single-worker legacy checkpoints remain supported. Reports include invocation search counters, worker seeds, CPU time and sampled process-tree memory; ordinary top-level diagnostics retain the champion's own search history.
+
+On Kaggle/Linux, run from an importable script with the usual `if __name__ == '__main__':` entry point. For a read-only dataset checkout, choose writable output and cache paths:
+
+```bash
+python /kaggle/input/YOUR_DATASET/wormhole_solver.py \
+  --database '/kaggle/input/YOUR_DATASET/database (1).npz' \
+  --initial-solution /kaggle/input/YOUR_DATASET/solution.npy \
+  --search-mode lns --workers 2 --seed 42 --max-runtime 300 \
+  --graph-cache /kaggle/working/wormhole-graph-cache \
+  --output /kaggle/working/wormhole-run
+```
+
+For profiling and paired benchmarks, choose fresh output directories:
+
+```powershell
+.venv/Scripts/python.exe profile_optimizer.py --backend reference --trials 300 --seed 42 --output benchmark-profile-reference
+.venv/Scripts/python.exe profile_optimizer.py --backend optimized --trials 300 --seed 42 --output benchmark-profile-optimized
+.venv/Scripts/python.exe benchmark_performance.py --initial-solution results-lns-best/solution.npy --seeds 0 1 2 3 4 --seconds 30 --workers 1 2 4 --trials 300 --output benchmark-performance-new
+```
+
+The profiler writes `cpu.pstats`, a readable `cpu.txt`, and memory/setup measurements. The benchmark rotates arm order across seeds, verifies exact fixed-work trajectories, measures evaluated and feasible candidates per second, records search time separately from invocation/setup time, validates resulting solutions with ESA and hashes existing solution artifacts to confirm preservation. Raw benchmark/checkpoint files are ignored by Git; the findings are documented in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
 
 ## Algorithm
 

@@ -124,7 +124,10 @@ class WarmSearch:
     """The state changes only after a complete, officially verified trial."""
 
     def __init__(self, problem, network, validator, chromosome, seed=42, state=None, policy=None,
-                 search_mode=None, operators=None):
+                 search_mode=None, operators=None, backend="optimized"):
+        if backend not in ("reference", "optimized", "python"):
+            raise ValueError("Invalid performance backend.")
+        self.backend = backend
         self.problem, self.network, self.validator = problem, network, validator
         report = self.checked_report(chromosome)
         self.loaded_score = report['fitness'][0]
@@ -182,8 +185,18 @@ class WarmSearch:
     def checked_report(self, chromosome):
         report = evaluate(self.problem, chromosome, self.network)
         fitness = self.validator.validate(chromosome, report)
-        report.update(fitness=fitness, official_fitness=fitness, official_validated=True)
+        report.update(fitness=fitness, official_validated=getattr(self.validator, "is_official", True))
+        if report["official_validated"]:
+            report["official_fitness"] = fitness
         return report
+
+    def candidate_report(self, paths):
+        if self.backend == "reference":
+            return evaluate(self.problem, self.problem.encode(paths), self.network)
+        from incremental_evaluation import FleetEvaluator
+        if not hasattr(self, "_fleet_evaluator"):
+            self._fleet_evaluator = FleetEvaluator(self.problem, self.network)
+        return self._fleet_evaluator.evaluate(paths, self.report)
 
     @staticmethod
     def rank(report):
@@ -230,8 +243,7 @@ class WarmSearch:
                 continue
             fleet = paths.copy()
             fleet[ship] = candidate
-            vector = p.encode(fleet)
-            report = evaluate(p, vector, self.network)
+            report = self.candidate_report(fleet)
             counters['evaluated'] += 1
             individual_gain = report['ship_variances'][ship] < self.report['ship_variances'][ship]
             if report['fitness'][1] or report['fitness'][2]:
@@ -245,7 +257,7 @@ class WarmSearch:
                 counters['feasible_primary_candidates'] += int(report['fitness'][0] < self.report['fitness'][0])
             if not report['feasible'] or self.rank(report) >= self.rank(best_report):
                 continue
-            best_report, best_vector = report, vector
+            best_report, best_vector = report, p.encode(fleet)
         if best_vector is not self.state['chromosome']:
             best_report = self.checked_report(best_vector)
             if best_report['fitness'][0] > self.loaded_score or self.rank(best_report) >= self.rank(self.report):
@@ -281,6 +293,11 @@ class WarmSearch:
                       objective_ship_counts=self.state['objective_ship_counts'],
                       bottleneck_ships=[i+1 for i in bottleneck_ships(self.report['ship_variances'])],
                       diagnostics=self.state['diagnostics'], search_mode=self.state['search_mode'])
+        report["performance_backend"] = self.backend
+        if "performance" in self.state:
+            report["performance"] = self.state["performance"]
+        if "parallel" in self.state:
+            report["worker_seeds"] = self.state["parallel"]["seeds"]
         if self.state['search_mode'] == 'lns':
             from lns import operator_weights
             report.update(lns_operators=self.state['lns_operators'], operator_stats=self.state['operator_stats'],
@@ -301,12 +318,18 @@ def publish(output, snapshot, fingerprints):
 
 def run_warm_start(database, output, *, initial_solution=None, resume=None,
                    max_runtime=60., checkpoint_interval=30., seed=42,
-                   max_iterations=None, progress=print, ship_policy=None, search_mode=None, operators=None):
+                   max_iterations=None, progress=print, ship_policy=None, search_mode=None, operators=None,
+                   workers=None, worker_seeds=None, backend=None, graph_cache=None):
     """Optimize for a new per-invocation budget, preserving the verified incumbent.
 
     max_iterations is an optional deterministic trial budget for programmatic
     callers. Interrupted partial trials restart from their saved random state.
     """
+    setup_started = time.perf_counter()
+    if workers is not None and (type(workers) is not int or workers < 1):
+        raise ValueError("workers must be a positive integer.")
+    if backend is not None and backend not in ("reference", "optimized", "python"):
+        raise ValueError("Invalid performance backend.")
     if search_mode is not None and search_mode not in ('local', 'lns'):
         raise ValueError('Invalid search mode.')
     if operators is not None and search_mode == 'local':
@@ -327,7 +350,8 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         saved = read_checkpoint(resume)
         protected_input = saved['initial_solution_path']
     check_output_directory(output, protected_input, resume)
-    with output_lock(output):
+    from performance_metrics import MemorySampler
+    with output_lock(output), MemorySampler() as memory:
         # Recheck after locking in case another run finished during acquisition.
         check_output_directory(output, protected_input, resume)
         fingerprints = dict(database_sha256=digest(database), evaluator_sha256=digest(SOURCE))
@@ -343,6 +367,21 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
             with Path(initial_solution).open('rb') as stream:
                 vector, shape = read_npy(stream)
             chromosome = vector.tolist()
+        saved_parallel = state.get('parallel') if state is not None else None
+        if saved_parallel is not None and (not isinstance(saved_parallel, dict)
+                or not isinstance(saved_parallel.get('seeds'), list)
+                or not saved_parallel['seeds']):
+            raise ValueError('Malformed parallel checkpoint.')
+        workers = workers if workers is not None else len(saved_parallel['seeds']) if saved_parallel else 1
+        from parallel_search import independent_seeds
+        seeds = list(worker_seeds) if worker_seeds is not None else (saved_parallel['seeds'] if saved_parallel else independent_seeds(seed, workers))
+        if saved_parallel and (len(saved_parallel['seeds']) != workers or saved_parallel['seeds'] != seeds):
+            raise ValueError('Resume requires the saved worker count and seeds.')
+        if (len(seeds) != workers or len(set(seeds)) != workers or any(type(v) is not int for v in seeds)):
+            raise ValueError('Provide exactly one distinct integer seed per worker.')
+        if state is not None and workers == 1 and worker_seeds is not None and seeds != [state['seed']]:
+            raise ValueError('Resume requires the saved worker seed.')
+        backend = backend or (state.get('performance_backend', 'optimized') if state else 'optimized')
         problem = Problem.load(database)
         if state is None and shape != (problem.n_ships*problem.jump_limit,):
             raise ValueError('Expected a one-dimensional initial decision vector.')
@@ -354,7 +393,10 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         progress('Loading official ESA evaluator and validating incumbent (outside search budget).')
         validator = OfficialEvaluator(database, problem.n_ships)
         search = WarmSearch(problem, network, validator, chromosome, seed, state, policy=ship_policy,
-                            search_mode=search_mode, operators=operators)
+                            search_mode=search_mode, operators=operators, backend=backend)
+        search.state["performance_backend"] = backend
+        if workers == 1 and worker_seeds is not None and state is None:
+            search.state.update(seed=seeds[0], rng_state=random.Random(seeds[0]).getstate())
         if state is None:
             search.state['initial_solution_path'] = str(Path(initial_solution).resolve())
         exported = output / 'solution.npy'
@@ -374,6 +416,23 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         previous_elapsed = search.state['elapsed_search_seconds']
         # A valid fallback exists on disk before any route editing starts.
         publish(output, search.snapshot(previous_elapsed), fingerprints)
+        setup_seconds = time.perf_counter()-setup_started
+        if workers > 1:
+            from parallel_search import run_parallel
+            from shared_graph import prepare_graph
+            manifest = prepare_graph(database, problem, network, graph_cache)
+            snapshot = run_parallel(search, manifest, workers, seeds, max_runtime, checkpoint_interval,
+                                    max_iterations, lambda snap: publish(output, snap, fingerprints), progress, memory)
+            search.report = search.checked_report(search.state['chromosome'])
+            if search.report['fitness'][0] > search.loaded_score:
+                raise RuntimeError('Refusing to export a worse solution.')
+            search.state['performance'].update(setup_seconds=setup_seconds,
+                invocation_seconds=time.perf_counter()-setup_started)
+            snapshot = search.snapshot(snapshot['elapsed_search_seconds'], snapshot['report']['interrupted'])
+            publish(output, snapshot, fingerprints)
+            return snapshot['report']
+        before_diagnostics = search.state['diagnostics'].copy()
+        cpu_started = time.process_time()
         start = time.perf_counter()
         deadline, next_save = start+max_runtime, start+checkpoint_interval
         interrupted = False
@@ -411,6 +470,12 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         search.report = search.checked_report(search.state['chromosome'])
         if search.report['fitness'][0] > search.loaded_score:
             raise RuntimeError('Refusing to export a solution worse than the loaded incumbent.')
+        memory.sample()
+        search.state['performance'] = dict(workers=1, worker_seeds=[search.state['seed']], backend=backend,
+            search_seconds=elapsed-previous_elapsed, setup_seconds=setup_seconds,
+            invocation_seconds=time.perf_counter()-setup_started, cpu_seconds=time.process_time()-cpu_started,
+            memory_peak=dict(memory.peak), diagnostics={key: value-before_diagnostics[key]
+                for key, value in search.state['diagnostics'].items()})
         snapshot = search.snapshot(elapsed, interrupted)
         publish(output, snapshot, fingerprints)
         progress(f'Officially validated solution and checkpoint written to {output}.')
