@@ -166,7 +166,7 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=ROOT/'database (1).npz')
-    parser.add_argument('--initial-solution', type=Path, default=ROOT/'results-lns-best/solution.npy')
+    parser.add_argument('--initial-solution', type=Path, default=ROOT/'results/solution.npy')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--seeds', nargs='+', type=int, default=list(range(10)))
     parser.add_argument('--seconds', type=float, default=30.)

@@ -6,49 +6,63 @@ The solver finds routes for all 12 ships, synchronizes their expected arrivals w
 
 ## Install and run
 
-The original multistart solver uses only Python's standard library. Warm-start optimization additionally requires the official evaluator's packages from `requirements-validation.txt`. With Python 3.11 or newer installed, run:
+With Python 3.11 or newer, install the official evaluator dependencies and run:
 
 ```powershell
-python wormhole_solver.py
+python -m pip install -r requirements-validation.txt
+python wormhole_solver.py --max-runtime 600
 ```
 
-If you manage Python with [uv](https://docs.astral.sh/uv/), these commands create and use an isolated Python environment on Windows:
+If you use [uv](https://docs.astral.sh/uv/) on Windows:
 
 ```powershell
 uv venv --python 3.13
-.venv/Scripts/python.exe wormhole_solver.py
+uv pip install --python .venv/Scripts/python.exe -r requirements-validation.txt
+$env:MPLCONFIGDIR = Join-Path (Get-Location) '.matplotlib-cache'
+.venv/Scripts/python.exe wormhole_solver.py --max-runtime 600
 ```
 
 On Linux/macOS, use `.venv/bin/python` in place of `.venv/Scripts/python.exe`.
+The database and default `results/solution.npy` are resolved relative to the solver.
+By default, the solver loads that solution and runs the existing local warm optimizer
+for 60 seconds. Use `--search-mode lns` to select LNS, or `--resume results/checkpoint.json`
+to continue the saved random stream and adaptive search history.
 
-The default database is `database (1).npz`, resolved relative to the script. New multistart runs write to `results-new/` by default; warm-start runs use `results-warm/`. The committed `results/` baseline is protected from overwrite. Output files are:
+`results/` is the only permanent results directory. Its saved solution was independently
+revalidated with the supplied official ESA evaluator on 2026-12-05:
+
+| Check | Result |
+| --- | --- |
+| Objective (lower is better) | 341.5934251552244 |
+| Invalid origins / paths | 0 / 0 |
+| Arrival spread | 0.9999534487724304 (limit: 1) |
+| Maximum jumps per ship | 337 (limit: 500) |
 
 | File | Contents |
 | --- | --- |
 | `solution.npy` | The 6,000-integer decision vector |
 | `submission.json` | The challenge's JSON submission format |
-| `report.json` | Fitness, constraint checks, arrivals, variances, jumps, complete paths and run settings |
+| `report.json` | Fitness, constraints, routes and winning run metadata |
+| `checkpoint.json` | Winning routes, random stream and adaptive search state |
+| `verification.json` | Official validation and solution/database/evaluator hashes |
 
-To search more candidates with a reproducible random seed:
+A directory named `results` is initialized only with an officially validated feasible
+solution. Once a solution exists, all four solver artifacts are replaced only for a
+**strictly lower official objective**. Equal-score moves, periodic checkpoints,
+zero-budget runs and worse inputs leave the saved artifacts unchanged. Secondary
+improvements remain available to the search in memory. `verification.json` is updated with the saved solution's official fitness and hashes.
+Resume also repairs incomplete exports from a previously committed improvement.
+
+For temporary experiments, choose a fresh ignored directory with `--output results-experiment`.
+Experimental directories retain periodic checkpoints and secondary improvements.
+The original multistart constructor remains available explicitly:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --restarts 30 --attempts 168 --seed 123 --output results-long
+.venv/Scripts/python.exe wormhole_solver.py --from-scratch --restarts 30 --attempts 168 --seed 123 --output results-experiment
 ```
 
-The default is 8 restarts and 28 candidate walks per ship per restart. More search can improve the result but costs more time. Output is written only after finding a feasible solution; a failed search exits with an error. Choose a fresh output folder for each new run. Existing output artifacts are rejected unless explicitly resuming a warm-start checkpoint. Nothing is submitted to ESA automatically.
-
-The included `results/` was generated with seed 42, 8 restarts and 28 attempts per ship. The original ESA evaluator independently accepted it and agreed with all four entries of the standalone evaluator's fitness vector:
-
-| Check | Result |
-| --- | --- |
-| Objective (lower is better) | 431.51475976628717 |
-| Invalid origins | 0 |
-| Invalid paths | 0 |
-| Arrival spread | 0.9993119239807129 (limit: 1) |
-| Maximum jumps per ship | 299 (limit: 500) |
-| Recorded runtime | About 62 seconds on the development machine |
-
-The automated tests include solver behavior, official evaluator comparisons, warm-start safety, interruption recovery and CLI resumption. Both saved submission formats were also validated with third-party packages disabled (`python -S`).
+From-scratch mode requires a fresh experimental output directory. It still uses only
+the standard library. Nothing is submitted to ESA automatically.
 
 ## Continue optimizing an existing solution
 
@@ -57,21 +71,21 @@ Install the validation dependencies, then load the existing feasible chromosome:
 ```powershell
 uv pip install --python .venv/Scripts/python.exe -r requirements-validation.txt
 $env:MPLCONFIGDIR = Join-Path (Get-Location) '.matplotlib-cache'
-.venv/Scripts/python.exe wormhole_solver.py --initial-solution results/solution.npy --max-runtime 600 --checkpoint-interval 30 --output results-warm
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution results/solution.npy --max-runtime 600 --checkpoint-interval 30
 ```
 
 Warm-start reconstructs the loaded routes and retains their fleet as its incumbent. It first tries local route improvements within the arrival interval permitted by the other ships, then proposes randomized short segment reconnections with a bounded beam. New warm searches prioritize the ships within 5% of the largest current variance, share work fairly among those near bottlenecks, and spend every tenth trial exploring an underserved ship. They check the complete fleet before accepting a move. It does not invoke the original from-scratch constructor. On minimax plateaus it can improve secondary ship costs while keeping the primary objective unchanged.
 
-The loaded solution, every exported incumbent, and the final solution are checked with the supplied official ESA evaluator. Single-worker search also checks each accepted move immediately. Independent workers use the exact fleet evaluator locally; the coordinator checks each received incumbent with ESA before checkpointing it, including incumbents from workers that do not win. An invalid or malformed input fails before creating a checkpoint or exporting a solution. Every exported incumbent is feasible and has an official objective no greater than the solution loaded for that invocation. The original input file and the repository's `results/` files are protected, including file aliases. To start from a previous NPY while keeping it intact, choose a different, fresh output directory.
+The loaded solution, every exported incumbent, and the final solution are checked with the supplied official ESA evaluator. Single-worker search also checks each accepted move immediately. Independent workers use the exact fleet evaluator locally; the coordinator checks each received incumbent with ESA before checkpointing it, including incumbents from workers that do not win. An invalid or malformed input fails before creating a checkpoint or exporting a solution. Every exported incumbent is feasible and has an official objective no greater than the solution loaded for that invocation. External input files and aliases of permanent result files remain protected. Loading `results/solution.npy` into `results/` is supported; only a strictly better official objective is saved there.
 
-`--max-runtime` is the **optimization budget in seconds**; warm-start defaults to 60 seconds. Database loading, graph construction, initial ESA validation and final ESA validation/export are additional work. The official NetworkX graph is loaded once per invocation and can take substantial time and memory on this two-million-edge instance. Search uses cooperative deadline checks and may finish a short validation or filesystem operation after its deadline. A budget of zero validates and checkpoints the loaded solution without editing routes. The original multistart mode also accepts the limit and returns its best complete feasible fleet; if none has been found, it exits without a solution. `--restarts` and `--attempts` configure the original multistart mode only.
+`--max-runtime` is the **optimization budget in seconds**; warm-start defaults to 60 seconds. Database loading, graph construction, initial ESA validation and final ESA validation/export are additional work. The official NetworkX graph is loaded once per invocation and can take substantial time and memory on this two-million-edge instance. Search uses cooperative deadline checks and may finish a short validation or filesystem operation after its deadline. A budget of zero validates the loaded solution without editing routes; an existing equal or better permanent result stays unchanged. The original multistart mode also accepts the limit and returns its best complete feasible fleet; if none has been found, it exits without a solution. `--restarts` and `--attempts` configure the original multistart mode only.
 
 ## Adaptive Large Neighborhood Search (LNS)
 
 Enable LNS on an existing feasible solution:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --initial-solution results-performance-best/solution.npy --search-mode lns --max-runtime 600 --output results-lns
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution results/solution.npy --search-mode lns --max-runtime 600 --output results-lns
 ```
 
 `--search-mode local` retains the previous bottleneck-driven optimizer and remains the compatibility default. Resume restores the saved search mode; add `--search-mode lns` to migrate an older local checkpoint. The incumbent, origin/path validity, 500-jump limit, synchronized arrivals, complete chronological penalties and official minimax objective are checked before committing an improvement. LNS preserves the existing sorted-variance secondary criterion and never exports a result worse than its loaded feasible incumbent.
@@ -93,7 +107,7 @@ The retained default pool is `local segment-5 segment-10 segment-20`. A three-se
 To investigate every implemented neighborhood:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --initial-solution results-performance-best/solution.npy --search-mode lns --lns-operators local segment-3 segment-5 segment-10 segment-20 whole-route multi-ship --max-runtime 600 --output results-lns-all
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution results/solution.npy --search-mode lns --lns-operators local segment-3 segment-5 segment-10 segment-20 whole-route multi-ship --max-runtime 600 --output results-lns-all
 ```
 
 Segment repair uses bounded bidirectional labels with signed temporal resources, an exact hop allowance, visited-node exclusions, and a preserved incumbent corridor. A replacement may use one fewer through two more edges, subject to the remaining jump budget. It filters reconstructed routes by float32 arrival time before complete-fleet evaluation. It is a heuristic constrained path search, not an exact shortest-path certificate. Whole-route repair uses variance-weighted suffix trees plus randomized temporal routing. The suffix cache is keyed by the exact reserved-node set; it never reuses an invalid blocked-node tree. Multi-ship proposals are committed together only after the whole fleet improves.
@@ -113,10 +127,10 @@ Both evaluation arms start from the same fixed feasible solution and receive equ
 
 The independent comparison used **10 held-out seeds, 30 seconds per arm**. LNS won **10/10** pairs: mean objective **407.726685** versus **426.319380** for the previous bottleneck optimizer. That study's best score was **393.8633483630838**, independently ESA-verified. **69 tests passed at that stage**, and existing solution artifacts were preserved. Timings include small cooperative overruns; a completed checkpoint was recovered after one Windows final-export error, with provenance documented in the report.
 
-The retained LNS-study best and its adaptive state remain in `results-lns-best/`:
+Continue the current best solution and its adaptive state in `results/`:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --resume results-lns-best/checkpoint.json --max-runtime 600 --output results-lns-next
+.venv/Scripts/python.exe wormhole_solver.py --resume results/checkpoint.json --max-runtime 600
 ```
 
 ## Bottleneck-driven warm optimization
@@ -124,17 +138,17 @@ The retained LNS-study best and its adaptive state remain in `results-lns-best/`
 The ESA objective is `10000 * max(ship_variances)`. The default policy for a **new** warm search is now `bottleneck`: nine out of ten trials target ships at or above 95% of the current maximum variance. The least-served eligible ship is selected first, with higher variance breaking equal service counts. This includes exact ties and near ties. The remaining tenth trial explores the least-served ship in the fleet. The 95% threshold and 90% allocation are heuristic search settings, not ESA constraints.
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --initial-solution results-performance-best/solution.npy --ship-policy bottleneck --max-runtime 600 --output results-bottleneck
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution results/solution.npy --ship-policy bottleneck --max-runtime 600 --output results-bottleneck
 ```
 
-Each trial recalculates priorities from the current complete-fleet report, generates alternatives for the selected ship, and checks the full fleet's origins, directed paths, arrival spread and chronological penalties. An accepted move must improve `(official objective, descending sorted ship variances)` lexicographically. This permits reducing a second tied bottleneck while the objective remains unchanged, without permitting an increase in the official objective. Every accepted incumbent is independently checked by ESA and atomically checkpointed. Single-ship arrival bounds are derived from all other ships' current arrivals.
+Each trial recalculates priorities from the current complete-fleet report, generates alternatives for the selected ship, and checks the full fleet's origins, directed paths, arrival spread and chronological penalties. An accepted move must improve `(official objective, descending sorted ship variances)` lexicographically. This permits reducing a second tied bottleneck while the objective remains unchanged, without permitting an increase in the official objective. Every accepted incumbent is independently checked by ESA. Experimental runs checkpoint all accepted moves; `results/` checkpoints only strict objective improvements. Single-ship arrival bounds are derived from all other ships' current arrivals.
 
 The first visit to each selected ship, and every 32nd subsequent visit, performs local polishing; other visits use the existing randomized segment reconnect search. The route neighborhoods remain conservative: this change reallocates search effort rather than implementing global routing or a new sharing model.
 
 `--ship-policy round-robin` retains the previous warm search for comparison. Resume retains a checkpoint's saved policy. Checkpoints created before policy metadata existed retain the legacy round-robin policy unless explicitly migrated:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --resume results-performance-best/checkpoint.json --ship-policy bottleneck --max-runtime 600 --output results-bottleneck-resumed
+.venv/Scripts/python.exe wormhole_solver.py --resume results/checkpoint.json --ship-policy bottleneck --max-runtime 600 --output results-bottleneck-resumed
 ```
 
 The selected policy, per-ship selection/acceptance counts, objective-setting ship counts and candidate diagnostics are saved with the random state. Diagnostic counters cover completed trials: `generated` counts all returned proposals, including unchanged routes; `evaluated` counts changed complete-fleet candidates; `accepted + rejected = generated`. Rejection counters separate unchanged routes, invalid origins/paths, arrival violations, and remaining non-improving/unselected proposals. `individual_improvements_without_global_gain` counts feasible candidates that reduce the modified ship's penalized variance without strictly lowering the fleet objective; some are accepted as secondary improvements. Interrupted partial trials do not commit their counters or random state. Legacy checkpoints start these new counters at zero when first loaded.
@@ -150,24 +164,24 @@ It compares the original from-scratch solver, the previous warm scheduler, and t
 The completed benchmark covered **10 seeds, 3 arms, 20 seconds per arm**. Bottleneck warm search averaged **429.755076**, versus **430.867451** for previous warm search, winning 9 of 10 paired seeds. That study reached **428.2623813014652**, with all endpoints ESA-validated and existing results unchanged. At that stage, **48 tests** passed. Its raw outputs were later removed during cleanup. The current winning optimization run can be resumed with:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --resume benchmark-performance-study/seed-01/optimized-w1/checkpoint.json --max-runtime 600 --output results-bottleneck-next
+.venv/Scripts/python.exe wormhole_solver.py --resume results/checkpoint.json --max-runtime 600 --output results-bottleneck-next
 ```
 
 Detailed per-ship costs, rejection counts, timing tables, caveats and ranked next steps are in [BOTTLENECK_OPTIMIZATION.md](BOTTLENECK_OPTIMIZATION.md).
 
 ## Checkpoints and interrupted runs
 
-Warm runs save `checkpoint.json`, `solution.npy`, `submission.json` and `report.json` before editing routes, on accepted improvements, at `--checkpoint-interval` seconds (default 30), and on normal completion. A checkpoint contains the best chromosome, random generator state, completed iteration count, cumulative search time, original baseline score, protected input path, and database/evaluator SHA-256 hashes. Reports include `initial_score`, the current invocation's `loaded_score`, `official_fitness`, `official_validated`, `iterations`, `elapsed_search_seconds` and `interrupted`.
+Experimental warm runs save `checkpoint.json`, `solution.npy`, `submission.json` and `report.json` before editing routes, on accepted improvements, at `--checkpoint-interval` seconds (default 30), and on normal completion. In `results/`, writes occur only when the official objective strictly improves; checkpoints therefore contain the search state at that improvement. Resuming after an equal-score run restarts from the last saved improvement. A checkpoint contains the best chromosome, random generator state, completed iteration count, cumulative search time, original baseline score, protected input path, and database/evaluator SHA-256 hashes. Reports include `initial_score`, the current invocation's `loaded_score`, `official_fitness`, `official_validated`, `iterations`, `elapsed_search_seconds` and `interrupted`.
 
 Resume the checkpoint with a fresh runtime budget:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --resume results-warm/checkpoint.json --max-runtime 600
+.venv/Scripts/python.exe wormhole_solver.py --resume results/checkpoint.json --max-runtime 600
 ```
 
 Resume defaults to the checkpoint's directory and restores its seed, random stream and iteration position; `--seed` does not reset a resumed run. Database/evaluator hash mismatches are rejected. Resuming an older checkpoint cannot overwrite a better existing exported solution; load that better NPY into a fresh output directory instead. Use the same Python, dependency and solver versions for reproducible trial sequences. `--initial-solution` and `--resume` are mutually exclusive: loading a NPY starts a new search stream, while a checkpoint continues the saved stream.
 
-Press **Ctrl+C during optimization** to stop, officially validate the best incumbent, and save it (exit code 130). After a hard termination, resume the last committed checkpoint. A partial proposal without an accepted incumbent is discarded and retried from its saved random state. Accepted incumbents are immediately checkpointed; a hard termination may lose work since the last completed checkpoint.
+Press **Ctrl+C during optimization** to stop and officially validate the best incumbent (exit code 130). It is saved subject to the destination's improvement rule. After a hard termination, resume the last committed checkpoint. A partial proposal without an accepted incumbent is discarded and retried from its saved random state. Accepted incumbents meeting the destination's saving rule are immediately checkpointed; a hard termination may lose work since the last completed checkpoint.
 
 Files are written through flushed temporary siblings and atomic replacement. `checkpoint.json` is committed first and is the authoritative recovery record: if termination occurs between the other exports, resume reconstructs them from that checkpoint. The four output files are not a single filesystem transaction. An OS lock prevents two optimizers from writing the same directory and is released automatically when a process dies; the small `.optimizer.lock` file can remain on disk. Resume can use a fresh `--output` directory if desired.
 
@@ -176,27 +190,35 @@ The official evaluator dependencies are mandatory for warm-start; validation is 
 The earlier warm-start verification run passed **35 automated tests** with the official dependencies installed. On the full database, an 8-second warm search followed by a 5-second checkpoint resume improved the baseline objective from **431.51475976628717** to **431.036939007754**. The original baseline hashes remained unchanged, and the original solver ran with packages disabled (`python -S`), reproducing its first-restart score **437.71054453827674**. That older result directory was later removed after better solutions were retained. Continue from the current best checkpoint with:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --resume results-performance-best/checkpoint.json --max-runtime 600
+.venv/Scripts/python.exe wormhole_solver.py --resume results/checkpoint.json --max-runtime 600
 ```
 
 ## Retained results and cleanup
 
-Historical benchmark outputs, profiles and older result folders have been removed. The retained snapshots are `results/` (original baseline), `results-lns-best/` (the fixed performance-study input), and `results-performance-best/` (the current best). The original winning run's adaptive history remains in `benchmark-performance-study/seed-01/optimized-w1/checkpoint.json`.
+`results/` contains the best existing feasible solution and the original winning
+adaptive checkpoint (seed 1, 4,255 trials). The redundant `results-lns-best/`,
+`results-performance-best/` and raw benchmark directory were removed only after
+checking the consolidated NPY, submission, checkpoint and report against the official
+evaluator. Temporary results, benchmarks, caches and atomic-write files are ignored
+by Git.
 
-Written optimization reports and `PERFORMANCE_RESULTS.json` preserve the findings; references to deleted raw artifacts in historical reports describe their original provenance. The bottleneck benchmark now defaults to `results/solution.npy`, and the LNS benchmark defaults to `results-lns-best/solution.npy`. To reproduce historical comparisons exactly, their original starting solutions would need to be restored; new runs can use an explicit `--initial-solution`.
+Written optimization reports and `PERFORMANCE_RESULTS.json` preserve historical
+findings and provenance. Their original starting solutions and raw artifact paths
+may no longer exist. All benchmark/profiler defaults now use `results/solution.npy`;
+reproducing historical comparisons requires restoring their original inputs.
 
 ## Performance and independent workers
 
 Warm-start and LNS now use NumPy label expansion, bounded route caches and incremental full-fleet evaluation by default. They preserve float32 arrival rounding, chronological shared-node penalties and the minimax objective. The reference backend remains available for comparisons; the original multistart solver remains dependency-free.
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --initial-solution results-lns-best/solution.npy --search-mode lns --workers 2 --seed 42 --max-runtime 300 --output results-parallel
+.venv/Scripts/python.exe wormhole_solver.py --initial-solution results/solution.npy --search-mode lns --workers 2 --seed 42 --max-runtime 300 --output results-parallel
 .venv/Scripts/python.exe wormhole_solver.py --resume results-parallel/checkpoint.json --max-runtime 300
 ```
 
 `--workers` defaults to **1**. More workers increase CPU consumption and may give a worse final score than one worker under the same wall-clock budget. Use the measurements in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md) to choose a worker count. Workers optimize independently from the same incumbent; the coordinator retains the best feasible fleet using the objective followed by the sorted variance vector. It loads the official NetworkX evaluator once. Workers share a read-only, memory-mapped CSR graph and never construct their own NetworkX graphs.
 
-The final five-seed study measured **4.28×** more feasible evaluations per second for the optimized single worker, with mean objective **357.146945** versus **380.822028** for the equal-budget reference. Four workers evaluated more candidates but produced worse scores than one optimized worker on those five seeds. The best feasible result across the 20/30-second studies, **341.5934251552244**, is separately ESA-verified in `results-performance-best/`; the earlier `results-lns-best/` incumbent remains intact. **88 tests pass on Windows and Ubuntu/Linux.** Worker native numerical thread pools are limited to one thread to avoid unused memory reservations; the coordinator's environment is restored after spawning.
+The final five-seed study measured **4.28×** more feasible evaluations per second for the optimized single worker, with mean objective **357.146945** versus **380.822028** for the equal-budget reference. Four workers evaluated more candidates but produced worse scores than one optimized worker on those five seeds. The best feasible result across the 20/30-second studies, **341.5934251552244**, is separately ESA-verified in `results/`. **88 tests pass on Windows and Ubuntu/Linux.** Worker native numerical thread pools are limited to one thread to avoid unused memory reservations; the coordinator's environment is restored after spawning.
 
 | Argument | Meaning |
 | --- | --- |
@@ -210,19 +232,19 @@ The final five-seed study measured **4.28×** more feasible evaluations per seco
 
 These options apply to warm-start/resume mode. The graph cache is keyed by database SHA-256 and format/byte order, checked for corruption, and safe to reuse between runs. It contains generated data and is ignored by Git. An incompatible or corrupted cache fails explicitly; choose a fresh cache directory to rebuild it.
 
-Parallel checkpoints preserve **every** worker's routes, random state and adaptive operator history. Resume requires the saved worker count and seeds. To change the portfolio size or seeds, start a fresh run from its exported `solution.npy`. A computational budget of zero still validates and exports the incumbent. Ctrl-C requests cooperative worker checkpoints. Abrupt process death can lose work since the last completed checkpoint, while leaving its verified solution resumable. Worker failures are reported rather than treated as a successful search.
+Parallel checkpoints preserve **every** worker's routes, random state and adaptive operator history. Resume requires the saved worker count and seeds. To change the portfolio size or seeds, start a fresh run from its exported `solution.npy`. A computational budget of zero still validates the incumbent; it exports only if the destination permits it. Ctrl-C requests cooperative worker checkpoints. Abrupt process death can lose work since the last completed checkpoint, while leaving its verified solution resumable. Worker failures are reported rather than treated as a successful search.
 
 Seeds reproduce streams and fixed-trial runs. Wall-clock limits can stop at different trial counts because of operating-system scheduling. Programmatic `run_warm_start(..., max_iterations=N)` applies the limit **per worker** and is useful for exact reproducibility checks. Single-worker legacy checkpoints remain supported. Reports include invocation search counters, worker seeds, CPU time and sampled process-tree memory; ordinary top-level diagnostics retain the champion's own search history.
 
-On Kaggle/Linux, run from an importable script with the usual `if __name__ == '__main__':` entry point. For a read-only dataset checkout, choose writable output and cache paths:
+On Kaggle/Linux, run from an importable script with the usual `if __name__ == '__main__':` entry point. Include the repository's `results/` folder in the Kaggle dataset. For a read-only dataset checkout, choose writable output and cache paths. The first invocation initializes `/kaggle/working/results`; subsequent invocations should load `/kaggle/working/results/solution.npy` or resume its checkpoint to retain further improvements:
 
 ```bash
 python /kaggle/input/YOUR_DATASET/wormhole_solver.py \
   --database '/kaggle/input/YOUR_DATASET/database (1).npz' \
-  --initial-solution /kaggle/input/YOUR_DATASET/solution.npy \
+  --initial-solution /kaggle/input/YOUR_DATASET/results/solution.npy \
   --search-mode lns --workers 2 --seed 42 --max-runtime 300 \
   --graph-cache /kaggle/working/wormhole-graph-cache \
-  --output /kaggle/working/wormhole-run
+  --output /kaggle/working/results
 ```
 
 For profiling and paired benchmarks, choose fresh output directories:
@@ -230,7 +252,7 @@ For profiling and paired benchmarks, choose fresh output directories:
 ```powershell
 .venv/Scripts/python.exe profile_optimizer.py --backend reference --trials 300 --seed 42 --output benchmark-profile-reference
 .venv/Scripts/python.exe profile_optimizer.py --backend optimized --trials 300 --seed 42 --output benchmark-profile-optimized
-.venv/Scripts/python.exe benchmark_performance.py --initial-solution results-lns-best/solution.npy --seeds 0 1 2 3 4 --seconds 30 --workers 1 2 4 --trials 300 --output benchmark-performance-new
+.venv/Scripts/python.exe benchmark_performance.py --initial-solution results/solution.npy --seeds 0 1 2 3 4 --seconds 30 --workers 1 2 4 --trials 300 --output benchmark-performance-new
 ```
 
 The profiler writes `cpu.pstats`, a readable `cpu.txt`, and memory/setup measurements. The benchmark rotates arm order across seeds, verifies exact fixed-work trajectories, measures evaluated and feasible candidates per second, records search time separately from invocation/setup time, validates resulting solutions with ESA and hashes existing solution artifacts to confirm preservation. Raw benchmark/checkpoint files are ignored by Git; the findings are documented in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).

@@ -1,1 +1,2 @@
-# The solver uses only Python's standard library. No packages are required.
+# --from-scratch uses only Python's standard library.
+# Default warm-start runs require requirements-validation.txt.

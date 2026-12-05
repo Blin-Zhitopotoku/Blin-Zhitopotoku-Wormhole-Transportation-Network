@@ -33,19 +33,19 @@ def same_path(first, second):
 
 
 def check_output_directory(output, initial_solution=None, resume=None):
-    """Protect the repository baseline, input file, and unrelated previous runs."""
+    """Allow guarded results updates; protect inputs and unrelated experiments."""
     output = Path(output)
-    if same_path(output, ROOT / 'results'):
-        raise ValueError('The original results/ baseline is protected; choose another --output directory.')
+    permanent = output.resolve().name == 'results'
     continuing = resume is not None and same_path(resume, output / 'checkpoint.json')
     for name in ARTIFACTS:
         target = output / name
-        if initial_solution is not None and same_path(target, initial_solution):
+        if initial_solution is not None and same_path(target, initial_solution) and not (
+                permanent and target.resolve() == Path(initial_solution).resolve()):
             raise ValueError('Output would overwrite the initial solution; choose another --output directory.')
-        for baseline_name in ARTIFACTS[:3]:
-            if same_path(target, ROOT / 'results' / baseline_name):
-                raise ValueError('An output file aliases the protected baseline.')
-        if target.exists() and not continuing:
+        for baseline_name in ARTIFACTS:
+            if not same_path(output, ROOT / 'results') and same_path(target, ROOT / 'results' / baseline_name):
+                raise ValueError('An output file aliases the permanent results.')
+        if target.exists() and not continuing and not permanent:
             raise ValueError(f'{target} already exists; use --resume or choose a new output directory.')
 
 
@@ -305,15 +305,58 @@ class WarmSearch:
         return dict(self.state, elapsed_search_seconds=elapsed, report=report)
 
 
-def publish(output, snapshot, fingerprints):
-    """checkpoint.json is authoritative if a process dies between file exports."""
+def publish(output, snapshot, fingerprints, *, search=None):
+    """Commit only strict improvements to results/, with checkpoint recovery."""
+    permanent = output.resolve().name == 'results'
+    recovering = False
+    if permanent:
+        if search is None or not getattr(search.validator, 'is_official', False):
+            raise ValueError('Updating results/ requires official validation.')
+        report = search.checked_report(snapshot['chromosome'])
+        score = report['fitness'][0]
+        checkpoint_path = output / 'checkpoint.json'
+        saved = read_checkpoint(checkpoint_path) if checkpoint_path.exists() else None
+        if saved is not None:
+            if any(saved.get(key) != value for key, value in fingerprints.items()):
+                raise ValueError('Permanent checkpoint database or evaluator hash does not match.')
+            if score > search.checked_report(saved['chromosome'])['fitness'][0]:
+                return False
+        existing = output / 'solution.npy'
+        if existing.exists():
+            with existing.open('rb') as stream:
+                vector, shape = read_npy(stream)
+            if shape != (search.problem.n_ships * search.problem.jump_limit,):
+                raise ValueError('Malformed permanent solution; refusing to overwrite results/.')
+            existing_score = search.checked_report(vector.tolist())['fitness'][0]
+            if score > existing_score:
+                return False
+            if score == existing_score:
+                # A committed improvement may have lost only its derivative exports.
+                if saved is None or snapshot['chromosome'] != saved['chromosome'] or vector.tolist() != saved['chromosome']:
+                    return False
+                try:
+                    if (json.loads((output / 'report.json').read_text(encoding='utf-8')) == saved['report']
+                            and json.loads((output / 'submission.json').read_text(encoding='utf-8'))[0]['decisionVector'] == saved['chromosome']
+                            and json.loads((output / 'verification.json').read_text(encoding='utf-8'))['solution_sha256'] == digest(existing)):
+                        return False
+                except (OSError, ValueError, KeyError, IndexError, TypeError):
+                    pass
+                snapshot, recovering = saved, True
+        if not recovering:
+            snapshot = dict(snapshot, report=dict(snapshot['report'], **report))
     checkpoint = dict(snapshot, version=CHECKPOINT_VERSION, **fingerprints)
-    atomic_json(output / 'checkpoint.json', checkpoint)
+    if not recovering:
+        atomic_json(output / 'checkpoint.json', checkpoint)
     atomic_write(output / 'solution.npy', lambda temporary: write_vector(temporary, snapshot['chromosome']))
     atomic_json(output / 'submission.json', [{
         'decisionVector': snapshot['chromosome'], 'problem': 'wormhole-transportation-network',
         'challenge': 'spoc-2-wormhole-transportation-network'}])
     atomic_json(output / 'report.json', snapshot['report'])
+    if permanent:
+        atomic_json(output / 'verification.json', dict(
+            official_fitness=snapshot['report']['official_fitness'],
+            solution_sha256=digest(output / 'solution.npy'), **fingerprints))
+    return True
 
 
 def run_warm_start(database, output, *, initial_solution=None, resume=None,
@@ -394,6 +437,10 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         validator = OfficialEvaluator(database, problem.n_ships)
         search = WarmSearch(problem, network, validator, chromosome, seed, state, policy=ship_policy,
                             search_mode=search_mode, operators=operators, backend=backend)
+        def save(snapshot):
+            if output.resolve().name == 'results':
+                return publish(output, snapshot, fingerprints, search=search)
+            return publish(output, snapshot, fingerprints)
         search.state["performance_backend"] = backend
         if workers == 1 and worker_seeds is not None and state is None:
             search.state.update(seed=seeds[0], rng_state=random.Random(seeds[0]).getstate())
@@ -415,21 +462,21 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         progress(f'Loaded feasible objective {search.loaded_score:.12f}; continuing its routes.')
         previous_elapsed = search.state['elapsed_search_seconds']
         # A valid fallback exists on disk before any route editing starts.
-        publish(output, search.snapshot(previous_elapsed), fingerprints)
+        save(search.snapshot(previous_elapsed))
         setup_seconds = time.perf_counter()-setup_started
         if workers > 1:
             from parallel_search import run_parallel
             from shared_graph import prepare_graph
             manifest = prepare_graph(database, problem, network, graph_cache)
             snapshot = run_parallel(search, manifest, workers, seeds, max_runtime, checkpoint_interval,
-                                    max_iterations, lambda snap: publish(output, snap, fingerprints), progress, memory)
+                                    max_iterations, save, progress, memory)
             search.report = search.checked_report(search.state['chromosome'])
             if search.report['fitness'][0] > search.loaded_score:
                 raise RuntimeError('Refusing to export a worse solution.')
             search.state['performance'].update(setup_seconds=setup_seconds,
                 invocation_seconds=time.perf_counter()-setup_started)
             snapshot = search.snapshot(snapshot['elapsed_search_seconds'], snapshot['report']['interrupted'])
-            publish(output, snapshot, fingerprints)
+            save(snapshot)
             return snapshot['report']
         before_diagnostics = search.state['diagnostics'].copy()
         cpu_started = time.process_time()
@@ -441,7 +488,7 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
             nonlocal next_save
             now = time.perf_counter()
             if now >= next_save:
-                publish(output, search.snapshot(previous_elapsed+now-start), fingerprints)
+                save(search.snapshot(previous_elapsed+now-start))
                 next_save = time.perf_counter()+checkpoint_interval
             if time.perf_counter() >= deadline:
                 raise TimeoutError
@@ -456,7 +503,7 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
                 completed += 1
                 if search.state['chromosome'] is not before_vector:
                     now = time.perf_counter()
-                    publish(output, search.snapshot(previous_elapsed+now-start), fingerprints)
+                    save(search.snapshot(previous_elapsed+now-start))
                     next_save = time.perf_counter()+checkpoint_interval
                 if search.report['fitness'][0] < before:
                     progress(f'Trial {search.state["iterations"]}: objective {search.report["fitness"][0]:.12f}')
@@ -477,6 +524,7 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
             memory_peak=dict(memory.peak), diagnostics={key: value-before_diagnostics[key]
                 for key, value in search.state['diagnostics'].items()})
         snapshot = search.snapshot(elapsed, interrupted)
-        publish(output, snapshot, fingerprints)
-        progress(f'Officially validated solution and checkpoint written to {output}.')
+        save(snapshot)
+        progress(f'Officially validated objective {search.report["fitness"][0]:.12f}; '
+                 f'{output} retains its best feasible solution.')
         return snapshot['report']

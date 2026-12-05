@@ -18,7 +18,7 @@ from wormhole_solver import Problem, Network
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=Path('database (1).npz'))
-    parser.add_argument('--initial-solution', type=Path, default=Path('results-lns-best/solution.npy'))
+    parser.add_argument('--initial-solution', type=Path, default=Path('results/solution.npy'))
     parser.add_argument('--backend', choices=('reference', 'python', 'optimized'), default='optimized')
     parser.add_argument('--trials', type=int, default=150)
     parser.add_argument('--seed', type=int, default=42)

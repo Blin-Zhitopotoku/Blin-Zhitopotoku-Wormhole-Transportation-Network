@@ -153,7 +153,7 @@ All original inputs and earlier best artifacts retain their hashes, including pr
 Continue the new best without overwriting it:
 
 ```powershell
-.venv/Scripts/python.exe wormhole_solver.py --resume results-lns-best/checkpoint.json --max-runtime 600 --output results-lns-next
+.venv/Scripts/python.exe wormhole_solver.py --resume results/checkpoint.json --max-runtime 600 --output results-lns-next
 ```
 
 Start LNS on another feasible NPY:
@@ -175,7 +175,7 @@ $env:MPLCONFIGDIR = Join-Path (Get-Location) '.matplotlib-cache'
 .venv/Scripts/python.exe -m unittest discover -s tests -v
 .venv/Scripts/python.exe benchmark_lns.py --modes lns-all --seconds 30 --seeds 0 1 2 --output benchmark-lns-pilot-new
 .venv/Scripts/python.exe benchmark_lns.py --modes previous lns --seconds 30 --seeds 10 11 12 13 14 15 16 17 18 19 --output benchmark-lns-new
-.venv/Scripts/python.exe validate_official.py results-lns-best/solution.npy
+.venv/Scripts/python.exe validate_official.py results/solution.npy
 ```
 
 Metadata archives exact code and environment. The original all-operator pilot precedes the default retention decision; `lns-all` always explicitly enables the entire implemented pool. The final evaluation uses the fixed retained pool. Re-running the current benchmark needs no recovery steps unless an actual interruption occurs; ordinary optimizer checkpoints remain resumable independently of the benchmark driver.

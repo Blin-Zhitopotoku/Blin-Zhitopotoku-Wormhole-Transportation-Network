@@ -6,6 +6,7 @@ import struct
 import shutil
 import unittest
 import uuid
+from unittest.mock import patch
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -39,6 +40,15 @@ def small_problem():
 
 
 class SolverTests(unittest.TestCase):
+    def test_cli_defaults_to_permanent_solution_and_output(self):
+        import wormhole_solver as solver
+        with patch('sys.argv', ['wormhole_solver.py', '--max-runtime', '0']), \
+                patch('warm_start.run_warm_start', return_value={'interrupted': False}) as run:
+            self.assertEqual(solver.main(), 0)
+        self.assertEqual(run.call_args.args[1], ROOT / 'results')
+        self.assertEqual(run.call_args.kwargs['initial_solution'], ROOT / 'results/solution.npy')
+        self.assertEqual(run.call_args.kwargs['max_runtime'], 0.)
+
     def test_solver_compensates_offsets_and_satisfies_window(self):
         p = small_problem()
         x, report = solve(p, restarts=2, attempts=8, seed=4, progress=lambda _: None)

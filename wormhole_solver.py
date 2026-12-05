@@ -274,12 +274,13 @@ def _solve(problem, restarts, attempts, seed, progress, poll):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=Path(__file__).with_name('database (1).npz'))
-    parser.add_argument('--output', type=Path, help='New output directory (default: results-new or results-warm).')
+    parser.add_argument('--output', type=Path, help='Output directory (default: results/ beside the solver).')
     parser.add_argument('--restarts', type=int, default=8)
     parser.add_argument('--attempts', type=int, default=28, help='Candidate walks per ship per restart.')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--validate', type=Path, help='Evaluate an existing .npy or submission JSON.')
-    parser.add_argument('--initial-solution', type=Path, help='Continue optimizing a feasible solution.npy.')
+    parser.add_argument('--initial-solution', type=Path, help='Continue optimizing a feasible NPY (default: results/solution.npy beside the solver).')
+    parser.add_argument('--from-scratch', action='store_true', help='Run the original multistart solver; requires a fresh experimental --output directory.')
     parser.add_argument('--search-mode', choices=('local', 'lns'), help='Warm search mode (default: local; resume retains saved mode).')
     parser.add_argument('--lns-operators', nargs='+', help='Enabled LNS operators; see README for names.')
     parser.add_argument('--ship-policy', choices=('bottleneck', 'round-robin'), help='Warm ship selection (new runs default to bottleneck; resume keeps saved policy).')
@@ -297,11 +298,13 @@ def main():
         parser.error('--max-runtime must be finite and nonnegative.')
     if not math.isfinite(args.checkpoint_interval) or args.checkpoint_interval <= 0:
         parser.error('--checkpoint-interval must be finite and positive.')
-    if sum(bool(value) for value in (args.validate, args.initial_solution, args.resume)) > 1:
-        parser.error('--validate, --initial-solution and --resume are mutually exclusive.')
+    if sum(bool(value) for value in (args.validate, args.initial_solution, args.resume, args.from_scratch)) > 1:
+        parser.error('--validate, --initial-solution, --resume and --from-scratch are mutually exclusive.')
+    if not any((args.validate, args.initial_solution, args.resume, args.from_scratch)):
+        args.initial_solution = Path(__file__).with_name('results') / 'solution.npy'
     if args.initial_solution or args.resume:
         from warm_start import run_warm_start
-        output = args.output or (args.resume.parent if args.resume else Path('results-warm'))
+        output = args.output or (args.resume.parent if args.resume else Path(__file__).with_name('results'))
         try:
             report = run_warm_start(args.database, output, initial_solution=args.initial_solution,
                                     resume=args.resume, max_runtime=60. if args.max_runtime is None else args.max_runtime,
@@ -328,7 +331,8 @@ def main():
         print(json.dumps(report, indent=2))
         return 0 if report['feasible'] else 1
     from warm_start import check_output_directory
-    args.output = args.output or Path('results-new')
+    if args.output is None or args.output.resolve().name == 'results':
+        parser.error('--from-scratch requires a fresh experimental --output directory. Use --initial-solution to improve results/.')
     check_output_directory(args.output)
     chromosome, report = solve(problem, args.restarts, args.attempts, args.seed, max_runtime=args.max_runtime)
     report.update(seed=args.seed, restarts=args.restarts, attempts_per_ship=args.attempts,

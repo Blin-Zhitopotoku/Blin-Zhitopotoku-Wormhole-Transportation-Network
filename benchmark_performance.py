@@ -183,7 +183,7 @@ def experiment(database, initial_solution, output, seeds, seconds, workers, tria
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=Path('database (1).npz'))
-    parser.add_argument('--initial-solution', type=Path, default=Path('results-lns-best/solution.npy'))
+    parser.add_argument('--initial-solution', type=Path, default=Path('results/solution.npy'))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--seeds', nargs='+', type=int, default=list(range(5)))
     parser.add_argument('--workers', nargs='+', type=int, default=[1, 2, 4])

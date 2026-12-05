@@ -1,30 +1,25 @@
 .venv/
 __pycache__/
+*.py[cod]
 *.nbc
 *.nbi
 .pytest_cache/
 .matplotlib-cache/
+# Temporary files, local tooling, caches and experimental output
+.idea/
+/.test-*/
+*.tmp
+*.pstats
+*.prof
+.optimizer.lock
+/.cache/
+/.performance-cache/
+/tmp/
+/temp/
+/experimental-*/
+/experiments/
 # Generated benchmark data
 /benchmark-*/
 
-# Keep only the winning run's resumable optimization state.
-!/benchmark-performance-study/
-/benchmark-performance-study/*
-!/benchmark-performance-study/seed-01/
-/benchmark-performance-study/seed-01/*
-!/benchmark-performance-study/seed-01/optimized-w1/
-/benchmark-performance-study/seed-01/optimized-w1/*
-!/benchmark-performance-study/seed-01/optimized-w1/checkpoint.json
-
 # Generated optimization runs
 /results-*/
-
-# Include the best feasible solution and its supporting files for Kaggle.
-!/results-performance-best/
-/results-performance-best/*
-!/results-performance-best/solution.npy
-!/results-performance-best/report.json
-!/results-performance-best/checkpoint.json
-
-# Shared graph and local performance environments
-/.performance-cache/

@@ -19,9 +19,8 @@ DEPENDENCIES = all(importlib.util.find_spec(name) for name in ('numpy', 'network
 
 
 class OutputSafetyTests(unittest.TestCase):
-    def test_baseline_and_input_cannot_be_output(self):
-        with self.assertRaisesRegex(ValueError, 'baseline'):
-            warm.check_output_directory(ROOT / 'results')
+    def test_results_allowed_but_experimental_inputs_are_protected(self):
+        warm.check_output_directory(ROOT / 'results', ROOT / 'results/solution.npy')
         with test_directory() as directory:
             source = directory / 'solution.npy'
             source.write_bytes(b'original')
@@ -135,6 +134,70 @@ class WarmStartTests(unittest.TestCase):
         self.assertEqual(report['iterations'], 0)
         self.assertTrue(report['feasible'])
         self.assertTrue(report['official_validated'])
+
+    def test_results_change_only_on_strict_official_improvement(self):
+        self.output = self.directory / 'results'
+        self.optimize(max_runtime=0.)
+        def artifacts():
+            return {name: (self.output / name).read_bytes() for name in warm.ARTIFACTS}
+        original = artifacts()
+        self.optimize(max_runtime=0.)  # Equal score must leave all artifacts intact.
+        self.assertEqual(artifacts(), original)
+        improved = self.optimize(max_iterations=1)
+        self.assertLess(improved['fitness'][0], improved['loaded_score'])
+        best = artifacts()
+        self.assertNotEqual(best, original)
+        self.optimize(max_runtime=0.)  # Worse external input must not replace the best.
+        self.assertEqual(artifacts(), best)
+        warm.run_warm_start(self.database, self.output,
+                            initial_solution=self.output / 'solution.npy',
+                            max_runtime=0., progress=lambda _: None)
+        self.assertEqual(artifacts(), best)
+        self.optimize(resume=self.output / 'checkpoint.json', max_iterations=1)
+        self.assertEqual(artifacts(), best)  # Resume heartbeat/final metadata stays in memory.
+
+    def test_results_recover_better_checkpoint_after_partial_export(self):
+        self.output = self.directory / 'results'
+        self.optimize(max_runtime=0.)
+        atomic_write = warm.atomic_write
+        def fail_solution(path, writer):
+            if path.name == 'solution.npy':
+                raise OSError('process died after checkpoint')
+            atomic_write(path, writer)
+        with patch.object(warm, 'atomic_write', side_effect=fail_solution):
+            with self.assertRaises(OSError):
+                self.optimize(max_iterations=1)
+        self.assertNotEqual(self.saved_vector(), self.checkpoint()['chromosome'])
+        best_checkpoint = (self.output / 'checkpoint.json').read_bytes()
+        self.optimize(max_runtime=0.)  # An older NPY must not overwrite the better checkpoint.
+        self.assertEqual((self.output / 'checkpoint.json').read_bytes(), best_checkpoint)
+        self.optimize(resume=self.output / 'checkpoint.json', max_runtime=0.)
+        self.assertEqual(self.saved_vector(), self.checkpoint()['chromosome'])
+
+    def test_results_reject_unofficial_publisher(self):
+        self.output = self.directory / 'results'
+        self.output.mkdir()
+        with self.assertRaisesRegex(ValueError, 'official validation'):
+            warm.publish(self.output, {}, {})
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_results_recover_exports_after_solution_was_already_replaced(self):
+        self.output = self.directory / 'results'
+        self.optimize(max_runtime=0.)
+        atomic_json = warm.atomic_json
+        def fail_submission(path, value):
+            if path.name == 'submission.json':
+                raise OSError('process died after solution export')
+            atomic_json(path, value)
+        with patch.object(warm, 'atomic_json', side_effect=fail_submission):
+            with self.assertRaises(OSError):
+                self.optimize(max_iterations=1)
+        committed = (self.output / 'checkpoint.json').read_bytes()
+        self.assertEqual(self.saved_vector(), self.checkpoint()['chromosome'])
+        self.optimize(resume=self.output / 'checkpoint.json', max_runtime=0.)
+        self.assertEqual((self.output / 'checkpoint.json').read_bytes(), committed)
+        self.assertEqual(json.loads((self.output / 'report.json').read_text()), self.checkpoint()['report'])
+        self.assertEqual(json.loads((self.output / 'submission.json').read_text())[0]['decisionVector'], self.saved_vector())
 
     def test_worse_candidate_is_never_exported(self):
         # The direct edge is more expensive on this fixture.
