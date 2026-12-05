@@ -256,7 +256,7 @@ def experiment(database, initial_solution, output, seeds, seconds, attempts=28):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=ROOT / 'database (1).npz')
-    parser.add_argument('--initial-solution', type=Path, default=ROOT / 'results-warm-verified/solution.npy')
+    parser.add_argument('--initial-solution', type=Path, default=ROOT / 'results/solution.npy')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--seeds', type=int, nargs='+', default=list(range(10)))
     parser.add_argument('--seconds', type=float, default=20.)
