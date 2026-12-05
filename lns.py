@@ -8,7 +8,9 @@ No heuristic proposal is an incumbent until full-fleet and ESA validation pass.
 from collections import OrderedDict, Counter
 from copy import deepcopy
 import heapq
+import hashlib
 import math
+import statistics
 import time
 
 from bottlenecks import select_ship
@@ -191,7 +193,7 @@ class RepairWorkspace:
         return [(node, [node]+path if reverse else path+[node], mean, cost)
                 for _, node, path, mean, cost in best]
 
-    def repair_segment(self, paths, report, ship, size, rng, poll):
+    def repair_segment(self, paths, report, ship, size, rng, poll, *, exploration=0., slack=0.):
         n, p = self.network, self.network.problem
         original = paths[ship]
         if len(original)-1 < size:
@@ -200,9 +202,11 @@ class RepairWorkspace:
         end = start+size
         corridor = original[start:end+1]
         old_mean, old_cost = self.statistics(corridor)
+        budget = old_cost*(1.+exploration)
         others = [arrival for i, arrival in enumerate(report['arrivals']) if i != ship]
         lower = max(others)-p.window if others else -math.inf
         upper = min(others)+p.window if others else math.inf
+        lower, upper = lower-slack, upper+slack
         # This tolerance affects proposals only. Exact float32 arrival checks
         # below and complete ESA validation remain mandatory.
         tolerance = max(1e-6, abs(report['arrivals'][ship])*2e-6)
@@ -218,9 +222,9 @@ class RepairWorkspace:
         forward_depth = (hops-1)//2
         reverse_depth = hops-1-forward_depth
         forward = self._beam(corridor[0], forward_depth, hops, mean_lower, mean_upper,
-                             old_mean, old_cost, forbidden, corridor, False, rng, poll)
+                             old_mean, budget, forbidden, corridor, False, rng, poll)
         reverse = self._beam(corridor[-1], reverse_depth, hops, mean_lower, mean_upper,
-                             old_mean, old_cost, forbidden, corridor, True, rng, poll)
+                             old_mean, budget, forbidden, corridor, True, rng, poll)
         proposals = []
         for node, prefix, mean, cost in forward:
             poll()
@@ -230,7 +234,7 @@ class RepairWorkspace:
                     continue
                 total_cost = cost+tail_cost+p.variances[edge]
                 total_mean = mean+tail_mean+p.means[edge]
-                if total_cost >= old_cost or not mean_lower <= total_mean <= mean_upper:
+                if total_cost >= budget or not mean_lower <= total_mean <= mean_upper:
                     continue
                 if set(prefix).intersection(suffix):
                     continue
@@ -241,7 +245,10 @@ class RepairWorkspace:
                 fleet[ship] = candidate
                 proposals.append((total_cost, fleet))
         proposals.sort(key=lambda item: item[0])
-        return [fleet for _, fleet in proposals[:8]], dict(destroyed_edges=size, ships_repaired=1)
+        selected = proposals[:8]
+        if exploration and len(proposals) > 4:
+            selected = proposals[:4]+rng.sample(proposals[4:], min(4, len(proposals)-4))
+        return [fleet for _, fleet in selected], dict(destroyed_edges=size, ships_repaired=1)
 
     def _whole(self, ship, blocked, lower, upper, rng, poll):
         n, p = self.network, self.network.problem
@@ -306,10 +313,11 @@ class RepairWorkspace:
                 blocked[node] = True
         return [fleet], info
 
-    def propose(self, operator, paths, report, ship, rng, poll, calls):
+    def propose(self, operator, paths, report, ship, rng, poll, calls, *, exploration=0., slack=0.):
         p, n = self.network.problem, self.network
         if operator.startswith('segment-'):
-            return self.repair_segment(paths, report, ship, int(operator.split('-')[1]), rng, poll)
+            return self.repair_segment(paths, report, ship, int(operator.split('-')[1]), rng, poll,
+                                       exploration=exploration, slack=slack)
         if operator == 'whole-route':
             return self.repair_whole(paths, report, ship, rng, poll)
         if operator == 'multi-ship':
@@ -317,6 +325,7 @@ class RepairWorkspace:
         blocked = blocked_except(p, paths, {ship})
         others = [a for i, a in enumerate(report['arrivals']) if i != ship]
         lower, upper = ((max(others)-p.window, min(others)+p.window) if others else (-math.inf, math.inf))
+        lower, upper = lower-slack, upper+slack
         candidates = ([_improve_route(paths[ship], n.indptr, p.targets, p.means, p.variances,
                                      p.delays[ship], lower, upper, blocked, poll=poll)] if calls % 32 == 0
                       else reconnect_segment(n, paths[ship], blocked, rng, poll))
@@ -328,8 +337,213 @@ class RepairWorkspace:
         return fleets, dict(destroyed_edges=0, ships_repaired=1)
 
 
+def annealing_state(score, chromosome, overrides=None):
+    config = dict(initial_temperature=score*.005, calibrate=True, schedule='geometric',
+                  cooling_rate=.995, stagnation_trials=500, violations=False,
+                  violation_penalty=score*4.)
+    config.update(overrides or {})
+    if (set(config) != {'initial_temperature', 'calibrate', 'schedule', 'cooling_rate',
+                       'stagnation_trials', 'violations', 'violation_penalty'}
+            or config['schedule'] not in ('geometric', 'linear', 'logarithmic')
+            or type(config['calibrate']) is not bool or type(config['violations']) is not bool
+            or type(config['stagnation_trials']) is not int or config['stagnation_trials'] < 1
+            or not 0 < config['cooling_rate'] < 1
+            or any(not math.isfinite(config[k]*20.) or config[k] <= 0 for k in ('initial_temperature', 'violation_penalty'))):
+        raise ValueError('Invalid annealing configuration.')
+    return dict(config=config, current_chromosome=list(chromosome),
+        base_temperature=config['initial_temperature'], temperature=config['initial_temperature'],
+        penalty=config['violation_penalty'], samples=[], energy_steps=0, cycle_steps=0,
+        stagnation=0, reheats=0, resets=0, calibrations=0, current_moves=0,
+        uphill_moves=0, infeasible_moves=0, feasible_moves=0, hashes=[], feasible_hashes=[],
+        worse_objective_moves=0, max_excursion=0., max_violation=0.)
+
+
+def energy(report, state, window):
+    """Primary minimax objective with a small plateau gradient and time penalty."""
+    f = report['fitness']
+    if (f[1] or f[2] or not all(math.isfinite(v) for v in f)
+            or f[3] > (.02*window if state['config']['violations'] else 0.)):
+        return math.inf
+    return f[0]+.01*10000*sum(report['ship_variances'])/len(report['ship_variances'])+state['penalty']*max(0., f[3])/window
+
+
+def temperature(state):
+    config, steps = state['config'], state['cycle_steps']
+    if config['schedule'] == 'geometric':
+        factor = max(.01, config['cooling_rate']**steps)
+    elif config['schedule'] == 'linear':
+        factor = max(.01, 1.-steps*(1.-config['cooling_rate']))
+    else:
+        factor = 1./(1.+math.log1p(steps)*(1.-config['cooling_rate'])*100.)
+    return state['base_temperature']*factor
+
+
+def metropolis(delta, heat, rng):
+    # Comparing logarithms avoids exp overflow/underflow and preserves tiny T.
+    return delta <= 0 or math.log(max(rng.random(), 1e-300)) < -delta/heat
+
+
+def observe_delta(state, delta):
+    if not math.isfinite(delta) or abs(delta) < 1e-12:
+        return
+    state['samples'] = (state['samples']+[abs(delta)])[-64:]
+    state['energy_steps'] += 1
+    if state['config']['calibrate'] and state['energy_steps'] % 16 == 0:
+        # A typical observed uphill change has target probability 1/4 at the
+        # start of a cycle. Recalibration changes scale, not the cooling clock.
+        target = statistics.median(state['samples'])/-math.log(.25)
+        initial = state['config']['initial_temperature']
+        target = min(initial*20., max(initial*.02, target))
+        state['base_temperature'] = math.exp(.8*math.log(state['base_temperature'])+.2*math.log(target))
+        state['calibrations'] += 1
+
+
+def annealing_step(search, poll):
+    """Keep the walk separate: search.report/state.chromosome always mean BEST."""
+    import random
+    from warm_start import tuple_state
+    p = search.problem
+    rng = random.Random()
+    rng.setstate(tuple_state(search.state['rng_state']))
+    walk = dict(search.state['annealing'])
+    current = getattr(search, '_annealing_report', None)
+    if current is None:
+        current = evaluate(p, walk['current_chromosome'], search.network)
+    selections = search.state['ship_selections'].copy()
+    ship = select_ship(current['ship_variances'], selections, search.state['iterations'], search.state['ship_policy'])
+    stats = deepcopy(search.state['operator_stats'])
+    operators = [name for name in search.state['lns_operators'] if not name.startswith('segment-')
+                 or len(current['paths'][ship])-1 >= int(name.split('-')[1])]
+    operator = select_operator(stats, operators or ['local'], rng)
+    record = stats[operator]
+    started = time.perf_counter()
+    best_vector, best_report = search.state['chromosome'], search.report
+    counters = dict(search.state['diagnostics'])
+    candidates = []
+    try:
+        poll()
+        workspace = getattr(search, '_repair_workspace', None)
+        if workspace is None:
+            workspace = RepairWorkspace(search.network, backend=search.backend)
+            search._repair_workspace = workspace
+        fleets, info = workspace.propose(operator, current['paths'], current, ship, rng, poll,
+            record['calls'], exploration=.15, slack=.02*p.window if walk['config']['violations'] else 0.)
+        counters['trials'] += 1
+        counters['generated'] += len(fleets)
+        record['generated'] += len(fleets)
+        from incremental_evaluation import FleetEvaluator
+        evaluator = getattr(search, '_annealing_evaluator', None)
+        if evaluator is None:
+            evaluator = FleetEvaluator(p, search.network)
+            search._annealing_evaluator = evaluator
+        current_energy = energy(current, walk, p.window)
+        for fleet in fleets:
+            poll()
+            if fleet == current['paths']:
+                counters['unchanged'] += 1
+                continue
+            report = (evaluate(p, p.encode(fleet), search.network) if search.backend == 'reference'
+                      else evaluator.evaluate(fleet, current))
+            counters['evaluated'] += 1
+            record['evaluated'] += 1
+            if report['fitness'][1] or report['fitness'][2]:
+                counters['path_rejected'] += 1
+                record['invalid_rejected'] += 1
+            elif report['fitness'][3] > 0:
+                counters['arrival_rejected'] += 1
+                record['arrival_rejected'] += 1
+            elif report['feasible']:
+                record['feasible'] += 1
+                if report['fitness'][0] < search.report['fitness'][0]:
+                    counters['feasible_primary_candidates'] += 1
+            value = energy(report, walk, p.window)
+            if math.isfinite(value):
+                candidates.append((value, report))
+                observe_delta(walk, value-current_energy)
+            if report['feasible'] and search.rank(report) < search.rank(best_report):
+                best_vector, best_report = p.encode(fleet), report
+        if best_vector is not search.state['chromosome']:
+            best_report = search.checked_report(best_vector)
+        moved = False
+        walk['temperature'] = temperature(walk)
+        if candidates:
+            if search.state['acceptance'] == 'greedy-expanded':
+                value, candidate = min(candidates, key=lambda item: search.rank(item[1]))
+                moved = candidate['feasible'] and search.rank(candidate) < search.rank(current)
+            else:
+                value, candidate = rng.choice(candidates)
+                moved = metropolis(value-current_energy, walk['temperature'], rng)
+            walk['cycle_steps'] += 1
+            if moved:
+                vector = p.encode(candidate['paths'])
+                walk['current_chromosome'] = vector
+                walk['current_moves'] += 1
+                walk['uphill_moves'] += int(value > current_energy+1e-12)
+                walk['worse_objective_moves'] += int(candidate['fitness'][0] > current['fitness'][0])
+                walk['infeasible_moves'] += int(not candidate['feasible'])
+                walk['feasible_moves'] += int(candidate['feasible'])
+                walk['max_excursion'] = max(walk['max_excursion'], candidate['fitness'][0]-best_report['fitness'][0])
+                walk['max_violation'] = max(walk['max_violation'], max(0., candidate['fitness'][3]))
+                key = hashlib.sha256(str(vector).encode('ascii')).hexdigest()
+                for name in (('hashes', 'feasible_hashes') if candidate['feasible'] else ('hashes',)):
+                    if key not in walk[name] and len(walk[name]) < 4096:
+                        walk[name] = walk[name]+[key]
+                current = candidate
+        improved = best_vector is not search.state['chromosome']
+        walk['stagnation'] = 0 if improved else walk['stagnation']+1
+        if walk['stagnation'] >= walk['config']['stagnation_trials']:
+            walk['reheats'] += 1
+            walk['stagnation'], walk['cycle_steps'] = 0, 0
+            walk['base_temperature'] = min(walk['config']['initial_temperature']*20., walk['base_temperature']*1.5)
+            if walk['reheats'] % 3 == 0:
+                walk['current_chromosome'], current = best_vector.copy(), best_report
+                walk['resets'] += 1
+        walk['temperature'] = temperature(walk)
+    except (TimeoutError, KeyboardInterrupt):
+        aborted = deepcopy(search.state['operator_stats'])
+        aborted[operator]['timeouts'] += 1
+        aborted[operator]['seconds'] += time.perf_counter()-started
+        search.state = dict(search.state, operator_stats=aborted)
+        raise
+    # Legacy diagnostics and operator rewards refer to BEST updates; exploratory
+    # walk acceptances have their own counters and never masquerade as exports.
+    primary = improved and best_report['fitness'][0] < search.report['fitness'][0]
+    gain = max(0., search.report['fitness'][0]-best_report['fitness'][0])
+    counters['accepted'] += int(improved)
+    counters['accepted_primary'] += int(primary)
+    counters['accepted_plateau'] += int(improved and not primary)
+    counters['rejected'] = counters['generated']-counters['accepted']
+    counters['rejected_other'] = counters['rejected']-counters['arrival_rejected']-counters['path_rejected']-counters['unchanged']
+    record['calls'] += 1
+    record['failed_repairs'] += int(not fleets)
+    record['accepted'] += int(improved)
+    record['primary'] += int(primary)
+    record['secondary'] += int(improved and not primary)
+    record['objective_gain'] += gain
+    record['reward'] += (9. if primary else 2. if improved else 0.)+100*gain/max(search.report['fitness'][0], 1e-12)
+    record['destroyed_edges'] += info['destroyed_edges']
+    record['ships_repaired'] += info['ships_repaired']
+    record['seconds'] += time.perf_counter()-started
+    if improved:
+        for before, after in zip(search.report['paths'], best_report['paths']):
+            record['changed_edges'] += sum((Counter(zip(before, before[1:]))-Counter(zip(after, after[1:]))).values())
+    selections[ship] += 1
+    acceptances = search.state['ship_acceptances'].copy()
+    acceptances[ship] += int(improved)
+    counts = search.state['objective_ship_counts'].copy()
+    for i, v in enumerate(current['ship_variances']):
+        counts[i] += int(v == max(current['ship_variances']))
+    search.state, search.report = dict(search.state, chromosome=best_vector, annealing=walk,
+        iterations=search.state['iterations']+1, rng_state=rng.getstate(), operator_stats=stats,
+        diagnostics=counters, ship_selections=selections, ship_acceptances=acceptances,
+        objective_ship_counts=counts), best_report
+    search._annealing_report = current
+
+
 def step(search, poll):
     """One atomic adaptive LNS trial; all acceptance uses the full fleet."""
+    if search.state.get('acceptance', 'greedy') != 'greedy':
+        return annealing_step(search, poll)
     import random
     from warm_start import tuple_state
     p = search.problem

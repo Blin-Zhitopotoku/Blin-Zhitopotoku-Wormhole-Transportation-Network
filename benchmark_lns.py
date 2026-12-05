@@ -27,7 +27,7 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
         raise ValueError('Choose a fresh benchmark output directory.')
     if (not seeds or len(seeds) != len(set(seeds)) or not math.isfinite(seconds) or seconds <= 0
             or not modes or len(modes) != len(set(modes))
-            or any(mode not in ('previous', 'lns', 'lns-all') for mode in modes)):
+            or any(mode not in ('previous', 'lns', 'lns-all', 'greedy-expanded', 'annealing', 'annealing-penalty') for mode in modes)):
         raise ValueError('Invalid seeds, budget or benchmark arms.')
     selected_operators = list(DEFAULT_OPERATORS if operators is None else operators)
     if not selected_operators or any(name not in OPERATORS for name in selected_operators):
@@ -48,7 +48,7 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
     baseline = warm.WarmSearch(problem, network, validator, initial, policy='bottleneck')
     fingerprints = dict(database_sha256=warm.digest(database), evaluator_sha256=warm.digest(SOURCE))
     source_files = ('lns.py', 'warm_start.py', 'wormhole_solver.py', 'routing.py',
-                    'bottlenecks.py', 'benchmark_lns.py')
+                    'bottlenecks.py', 'benchmark_lns.py', 'incremental_evaluation.py', 'vector_beam.py', 'parallel_search.py')
     metadata = dict(seeds=seeds, seconds=seconds, modes=modes, operators=selected_operators,
         initial_solution=str(Path(initial_solution).resolve()), initial_fitness=baseline.report['fitness'],
         setup_seconds=time.perf_counter()-started, python=platform.python_version(), platform=platform.platform(),
@@ -71,7 +71,9 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
                 chosen = list(OPERATORS) if mode == 'lns-all' else selected_operators
                 search = warm.WarmSearch(problem, network, validator, initial, seed=seed, policy='bottleneck',
                     search_mode='local' if mode == 'previous' else 'lns',
-                    operators=None if mode == 'previous' else chosen)
+                    operators=None if mode == 'previous' else chosen,
+                    acceptance=mode if mode in ('greedy-expanded', 'annealing') else 'annealing' if mode == 'annealing-penalty' else 'greedy',
+                    annealing=dict(violations=True) if mode == 'annealing-penalty' else None)
                 search.state['initial_solution_path'] = str(Path(initial_solution).resolve())
                 warm.publish(directory, search.snapshot(0.), fingerprints)
                 timeline = [dict(seconds=0., objective=search.report['fitness'][0])]
@@ -109,6 +111,8 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
                     iterations=search.state['iterations'], diagnostics=search.state['diagnostics'],
                     timeline=timeline, solution_path=str((directory / 'solution.npy').resolve()),
                     operator_stats=search.state.get('operator_stats', {}),
+                    annealing=search.snapshot(elapsed)['report'].get('annealing'),
+                    official_validated=search.report['official_validated'],
                     ship_selections=search.state['ship_selections'])
                 warm.atomic_json(directory / 'ships.json', ship_metrics(problem, network, validator, search.state['chromosome']))
                 warm.atomic_json(directory / 'experiment.json', row)
@@ -141,13 +145,14 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
         summary[mode] = dict(mean=statistics.mean(scores), median=statistics.median(scores),
             best=min(scores), worst=max(scores), stdev=statistics.stdev(scores) if len(scores)>1 else 0.,
             diagnostics=dict(aggregate), operators={name: dict(stats) for name, stats in by_operator.items()})
-    if 'previous' in modes:
+    comparator = 'lns' if 'lns' in modes else 'previous'
+    if comparator in modes:
         for mode in modes:
-            if mode == 'previous':
+            if mode == comparator:
                 continue
             differences = [next(r['objective'] for r in runs if r['seed']==seed and r['mode']==mode)
-                -next(r['objective'] for r in runs if r['seed']==seed and r['mode']=='previous') for seed in seeds]
-            summary[f'{mode}_minus_previous'] = dict(differences=differences,
+                -next(r['objective'] for r in runs if r['seed']==seed and r['mode']==comparator) for seed in seeds]
+            summary[f'{mode}_minus_{comparator}'] = dict(differences=differences,
                 mean=statistics.mean(differences), wins=sum(d<0 for d in differences),
                 ties=sum(d==0 for d in differences), losses=sum(d>0 for d in differences),
                 exact_sign_p=paired_sign_pvalue(differences))
@@ -170,7 +175,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--seeds', nargs='+', type=int, default=list(range(10)))
     parser.add_argument('--seconds', type=float, default=30.)
-    parser.add_argument('--modes', nargs='+', choices=('previous','lns','lns-all'), default=['previous','lns'])
+    parser.add_argument('--modes', nargs='+', choices=('previous','lns','lns-all','greedy-expanded','annealing','annealing-penalty'), default=['previous','lns'])
     parser.add_argument('--operators', nargs='+', choices=OPERATORS)
     args=parser.parse_args()
     experiment(args.database,args.initial_solution,args.output,args.seeds,args.seconds,args.modes,args.operators)

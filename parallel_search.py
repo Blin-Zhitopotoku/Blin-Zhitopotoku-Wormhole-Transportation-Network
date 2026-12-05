@@ -142,9 +142,14 @@ by the reference evaluator and ESA before it enters an authoritative checkpoint.
         state.pop('parallel', None)
         state.pop('performance', None)
         state['performance_backend'] = search.backend
-        for key in ('ship_policy', 'search_mode', 'lns_operators'):
+        for key in ('ship_policy', 'search_mode', 'lns_operators', 'acceptance'):
             if key in search.state:
                 state[key] = deepcopy(search.state[key])
+        if search.state.get('acceptance', 'greedy') != 'greedy':
+            from lns import annealing_state
+            config = search.state['annealing']['config']
+            if 'annealing' not in state or state['annealing']['config'] != config:
+                state['annealing'] = annealing_state(search.loaded_score, state['chromosome'], config)
     starts = [state['diagnostics'].copy() for state in states]
     context = mp.get_context('spawn')
     stop = context.Event()
@@ -203,6 +208,10 @@ by the reference evaluator and ESA before it enters an authoritative checkpoint.
         if improved:
             search.state = dict(state)
             search.report = report
+            if search.state.get('acceptance', 'greedy') != 'greedy':
+                # The worker's best and exploratory current can be different.
+                search._annealing_report = search.candidate_report(
+                    search.problem.decode(search.state['annealing']['current_chromosome']))
             progress(f'Worker {i}: objective {report["fitness"][0]:.12f}')
         states[i] = state
         worker_cpu[i] = message['cpu_seconds']

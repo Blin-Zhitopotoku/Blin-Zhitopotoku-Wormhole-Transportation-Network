@@ -311,7 +311,7 @@ class PortableSpawnTests(unittest.TestCase):
             database.write_bytes(b'portable graph fixture')
             manifest = prepare_graph(database, p, n, directory / 'cache')
             search = WarmSearch(p, n, LocalValidator(), p.encode(paths), seed=42,
-                                search_mode='lns', backend='python')
+                                search_mode='lns', backend='python', acceptance='annealing')
             result = run_parallel(search, manifest, 2, independent_seeds(42, 2), 20., 1., 8,
                                   lambda _: None, lambda _: None)
             self.assertEqual(len(result['parallel']['states']), 2)
@@ -320,7 +320,11 @@ class PortableSpawnTests(unittest.TestCase):
                 self.assertTrue(all(value == '1' for value in detail['numerical_threads'].values()))
             for state in result['parallel']['states']:
                 self.assertEqual(state['iterations'], 8)
+                self.assertEqual(state['acceptance'], 'annealing')
+                self.assertIn('current_chromosome', state['annealing'])
             self.assertFalse(result['report']['official_validated'])
+            current = evaluate(p, result['annealing']['current_chromosome'], n)
+            self.assertEqual(result['report']['annealing']['current_fitness'], current['fitness'])
 
 
 if __name__ == '__main__':

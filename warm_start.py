@@ -121,10 +121,10 @@ def tuple_state(value):
 
 
 class WarmSearch:
-    """The state changes only after a complete, officially verified trial."""
+    """Track a verified best fleet and, optionally, a separate exploratory walk."""
 
     def __init__(self, problem, network, validator, chromosome, seed=42, state=None, policy=None,
-                 search_mode=None, operators=None, backend="optimized"):
+                 search_mode=None, operators=None, backend="optimized", acceptance=None, annealing=None):
         if backend not in ("reference", "optimized", "python"):
             raise ValueError("Invalid performance backend.")
         self.backend = backend
@@ -142,6 +142,9 @@ class WarmSearch:
         rng = random.Random()
         rng.setstate(tuple_state(state['rng_state']))
         self.state, self.report = dict(state), report
+        self.state['acceptance'] = acceptance or state.get('acceptance', 'greedy')
+        if self.state['acceptance'] not in ('greedy', 'annealing', 'greedy-expanded'):
+            raise ValueError('Invalid acceptance policy.')
         # Legacy checkpoints retain their old trial sequence unless migration is
         # explicitly requested. New searches use the bottleneck policy.
         self.state['ship_policy'] = policy or state.get('ship_policy', 'round-robin' if 'report' in state else 'bottleneck')
@@ -157,11 +160,48 @@ class WarmSearch:
                 raise ValueError(f'Invalid checkpoint {key}.')
         if any(type(v) is not int or v < 0 for v in self.state['diagnostics'].values()):
             raise ValueError('Invalid checkpoint diagnostics.')
-        self.state['search_mode'] = search_mode or state.get('search_mode', 'local')
+        self.state['search_mode'] = search_mode or state.get('search_mode',
+            'lns' if self.state['acceptance'] != 'greedy' else 'local')
         if self.state['search_mode'] not in ('local', 'lns'):
             raise ValueError('Invalid search mode.')
         if operators is not None and self.state['search_mode'] != 'lns':
             raise ValueError('Operator selection requires LNS mode.')
+        if self.state['acceptance'] != 'greedy' and self.state['search_mode'] != 'lns':
+            raise ValueError('Annealing requires --search-mode lns.')
+        if annealing and self.state['acceptance'] == 'greedy':
+            raise ValueError('Temperature options require --acceptance annealing.')
+        if self.state['acceptance'] != 'greedy':
+            from lns import annealing_state, energy, temperature
+            walk = self.state.get('annealing')
+            if walk is None:
+                walk = annealing_state(self.loaded_score, chromosome, annealing)
+            else:
+                walk = dict(walk)
+                try:
+                    config = dict(walk['config'], **(annealing or {}))
+                    walk['config'] = annealing_state(self.loaded_score, chromosome, config)['config']
+                    if annealing and 'initial_temperature' in annealing:
+                        walk['base_temperature'], walk['cycle_steps'] = config['initial_temperature'], 0
+                    if annealing and 'violation_penalty' in annealing:
+                        walk['penalty'] = config['violation_penalty']
+                    integers = ('energy_steps', 'cycle_steps', 'stagnation', 'reheats', 'resets',
+                                'calibrations', 'current_moves', 'uphill_moves', 'infeasible_moves', 'feasible_moves', 'worse_objective_moves')
+                    if (any(type(walk[k]) is not int or walk[k] < 0 for k in integers)
+                            or any(not math.isfinite(walk[k]) or walk[k] <= 0 for k in ('base_temperature', 'temperature', 'penalty'))
+                            or any(not math.isfinite(walk[k]) or walk[k] < 0 for k in ('max_excursion', 'max_violation'))
+                            or len(walk['samples']) > 64 or any(not math.isfinite(x) or x <= 0 for x in walk['samples'])
+                            or any(len(walk[k]) > 4096 or any(not isinstance(x, str) or len(x) != 64 for x in walk[k]) for k in ('hashes', 'feasible_hashes'))):
+                        raise ValueError('Invalid annealing counters.')
+                    current = evaluate(problem, walk['current_chromosome'], network)
+                    if not math.isfinite(energy(current, walk, problem.window)):
+                        raise ValueError('Invalid annealing current solution.')
+                    if current['feasible'] and self.rank(current) < self.rank(report):
+                        raise ValueError('Annealing checkpoint lost its best feasible solution.')
+                    self._annealing_report = current
+                    walk['temperature'] = temperature(walk)
+                except (KeyError, TypeError, OverflowError) as exc:
+                    raise ValueError('Malformed annealing checkpoint.') from exc
+            self.state['annealing'] = walk
         if self.state['search_mode'] == 'lns':
             from lns import OPERATORS, DEFAULT_OPERATORS, empty_operator_stats
             selected = list(operators if operators is not None else state.get('lns_operators', DEFAULT_OPERATORS))
@@ -294,6 +334,16 @@ class WarmSearch:
                       bottleneck_ships=[i+1 for i in bottleneck_ships(self.report['ship_variances'])],
                       diagnostics=self.state['diagnostics'], search_mode=self.state['search_mode'])
         report["performance_backend"] = self.backend
+        report['acceptance'] = self.state['acceptance']
+        if self.state['acceptance'] != 'greedy':
+            walk = self.state['annealing']
+            report['annealing'] = {k: v for k, v in walk.items()
+                                   if k not in ('current_chromosome', 'samples', 'hashes', 'feasible_hashes')}
+            report['annealing']['unique_current_states'] = len(walk['hashes'])
+            report['annealing']['unique_feasible_states'] = len(walk['feasible_hashes'])
+            current = getattr(self, '_annealing_report', self.report)
+            report['annealing']['current_fitness'] = current['fitness']
+            report['annealing']['current_feasible'] = current['feasible']
         if "performance" in self.state:
             report["performance"] = self.state["performance"]
         if "parallel" in self.state:
@@ -362,7 +412,8 @@ def publish(output, snapshot, fingerprints, *, search=None):
 def run_warm_start(database, output, *, initial_solution=None, resume=None,
                    max_runtime=60., checkpoint_interval=30., seed=42,
                    max_iterations=None, progress=print, ship_policy=None, search_mode=None, operators=None,
-                   workers=None, worker_seeds=None, backend=None, graph_cache=None):
+                   workers=None, worker_seeds=None, backend=None, graph_cache=None,
+                   acceptance=None, annealing=None):
     """Optimize for a new per-invocation budget, preserving the verified incumbent.
 
     max_iterations is an optional deterministic trial budget for programmatic
@@ -436,7 +487,8 @@ def run_warm_start(database, output, *, initial_solution=None, resume=None,
         progress('Loading official ESA evaluator and validating incumbent (outside search budget).')
         validator = OfficialEvaluator(database, problem.n_ships)
         search = WarmSearch(problem, network, validator, chromosome, seed, state, policy=ship_policy,
-                            search_mode=search_mode, operators=operators, backend=backend)
+                            search_mode=search_mode, operators=operators, backend=backend,
+                            acceptance=acceptance, annealing=annealing)
         def save(snapshot):
             if output.resolve().name == 'results':
                 return publish(output, snapshot, fingerprints, search=search)

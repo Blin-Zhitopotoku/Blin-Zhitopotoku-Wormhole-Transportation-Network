@@ -33,10 +33,10 @@ revalidated with the supplied official ESA evaluator on 2026-12-05:
 
 | Check | Result |
 | --- | --- |
-| Objective (lower is better) | 341.5934251552244 |
+| Objective (lower is better) | 318.7062928282103 |
 | Invalid origins / paths | 0 / 0 |
-| Arrival spread | 0.9999534487724304 (limit: 1) |
-| Maximum jumps per ship | 337 (limit: 500) |
+| Arrival spread | 0.9999210834503174 (limit: 1) |
+| Maximum jumps per ship | 352 (limit: 500) |
 
 | File | Contents |
 | --- | --- |
@@ -133,6 +133,35 @@ Continue the current best solution and its adaptive state in `results/`:
 .venv/Scripts/python.exe wormhole_solver.py --resume results/checkpoint.json --max-runtime 600
 ```
 
+## Simulated annealing with LNS
+
+Annealing is an opt-in acceptance policy. It maintains a current exploratory
+fleet separately from the best feasible fleet; only the latter is exported.
+Use the existing LNS neighborhoods with configurable temperature and cooling:
+
+```powershell
+python wormhole_solver.py --search-mode lns --acceptance annealing --max-runtime 600
+python wormhole_solver.py --search-mode lns --acceptance annealing --initial-temperature 1 --cooling-schedule geometric --cooling-rate .995 --stagnation-trials 500 --max-runtime 600
+```
+
+Temperature calibration uses observed energy changes. Stagnation triggers
+reheating and periodic restarts from the best. Resume preserves the current walk,
+temperature and random stream. Greedy acceptance remains the default; use
+`--acceptance greedy-expanded` only for a control with the same expanded segment
+proposals. The experimental `--annealing-violations` option permits small
+synchronization violations inside the walk and never inside a submitted solution.
+
+See [SIMULATED_ANNEALING.md](SIMULATED_ANNEALING.md) for the mathematical model,
+penalty experiment, equal-budget comparison and limitations. Retention depends
+on measured solution quality or broader feasible exploration, not on the number
+of infeasible states visited.
+
+Five seeds with 30 seconds per arm showed no improvement in the primary objective.
+Feasible-only annealing visited a median of **25 distinct feasible walk states**,
+versus **2** for the matched greedy control, so it is retained for exploration.
+The penalty variant showed no quality benefit and remains explicitly experimental.
+All 20 endpoints were ESA-validated; **110 tests pass**.
+
 ## Bottleneck-driven warm optimization
 
 The ESA objective is `10000 * max(ship_variances)`. The default policy for a **new** warm search is now `bottleneck`: nine out of ten trials target ships at or above 95% of the current maximum variance. The least-served eligible ship is selected first, with higher variance breaking equal service counts. This includes exact ties and near ties. The remaining tenth trial explores the least-served ship in the fleet. The 95% threshold and 90% allocation are heuristic search settings, not ESA constraints.
@@ -195,8 +224,9 @@ The earlier warm-start verification run passed **35 automated tests** with the o
 
 ## Retained results and cleanup
 
-`results/` contains the best existing feasible solution and the original winning
-adaptive checkpoint (seed 1, 4,255 trials). The redundant `results-lns-best/`,
+`results/` contains the best existing feasible solution and its checkpoint
+(objective 318.7062928282103, annealing seed 14; selected by the secondary
+variance ranking among tied primary scores). The redundant `results-lns-best/`,
 `results-performance-best/` and raw benchmark directory were removed only after
 checking the consolidated NPY, submission, checkpoint and report against the official
 evaluator. Temporary results, benchmarks, caches and atomic-write files are ignored
@@ -218,7 +248,7 @@ Warm-start and LNS now use NumPy label expansion, bounded route caches and incre
 
 `--workers` defaults to **1**. More workers increase CPU consumption and may give a worse final score than one worker under the same wall-clock budget. Use the measurements in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md) to choose a worker count. Workers optimize independently from the same incumbent; the coordinator retains the best feasible fleet using the objective followed by the sorted variance vector. It loads the official NetworkX evaluator once. Workers share a read-only, memory-mapped CSR graph and never construct their own NetworkX graphs.
 
-The final five-seed study measured **4.28×** more feasible evaluations per second for the optimized single worker, with mean objective **357.146945** versus **380.822028** for the equal-budget reference. Four workers evaluated more candidates but produced worse scores than one optimized worker on those five seeds. The best feasible result across the 20/30-second studies, **341.5934251552244**, is separately ESA-verified in `results/`. **88 tests pass on Windows and Ubuntu/Linux.** Worker native numerical thread pools are limited to one thread to avoid unused memory reservations; the coordinator's environment is restored after spawning.
+The final five-seed study measured **4.28×** more feasible evaluations per second for the optimized single worker, with mean objective **357.146945** versus **380.822028** for the equal-budget reference. Four workers evaluated more candidates but produced worse scores than one optimized worker on those five seeds. The best feasible result across the 20/30-second studies, **341.5934251552244**, was separately ESA-verified at that stage; the current best is listed above. **88 tests passed on Windows and Ubuntu/Linux at that stage.** Worker native numerical thread pools are limited to one thread to avoid unused memory reservations; the coordinator's environment is restored after spawning.
 
 | Argument | Meaning |
 | --- | --- |

@@ -282,6 +282,14 @@ def main():
     parser.add_argument('--initial-solution', type=Path, help='Continue optimizing a feasible NPY (default: results/solution.npy beside the solver).')
     parser.add_argument('--from-scratch', action='store_true', help='Run the original multistart solver; requires a fresh experimental --output directory.')
     parser.add_argument('--search-mode', choices=('local', 'lns'), help='Warm search mode (default: local; resume retains saved mode).')
+    parser.add_argument('--acceptance', choices=('greedy', 'annealing', 'greedy-expanded'), help='LNS acceptance policy; greedy-expanded is the matched-neighborhood benchmark control.')
+    parser.add_argument('--initial-temperature', type=float, help='Initial temperature in objective units (default: 0.5%% of loaded score).')
+    parser.add_argument('--cooling-schedule', choices=('geometric', 'linear', 'logarithmic'))
+    parser.add_argument('--cooling-rate', type=float, help='Geometric rate in (0,1), also controls other schedules (default .995).')
+    parser.add_argument('--stagnation-trials', type=int, help='Completed trials without a best improvement before reheating (default 500).')
+    parser.add_argument('--no-temperature-calibration', action='store_false', dest='calibrate_temperature', default=None)
+    parser.add_argument('--annealing-violations', action='store_true', default=None, help='Experimentally allow arrival violations up to 2%% of the window; exports remain feasible.')
+    parser.add_argument('--violation-penalty', type=float, help='Penalty per window-width of arrival violation (default: 4 times initial objective).')
     parser.add_argument('--lns-operators', nargs='+', help='Enabled LNS operators; see README for names.')
     parser.add_argument('--ship-policy', choices=('bottleneck', 'round-robin'), help='Warm ship selection (new runs default to bottleneck; resume keeps saved policy).')
     parser.add_argument('--resume', type=Path, help='Resume a warm-start checkpoint.json, including random state.')
@@ -292,6 +300,10 @@ def main():
     parser.add_argument('--graph-cache', type=Path, help='Writable shared graph cache (default: .performance-cache/graphs).')
     parser.add_argument('--checkpoint-interval', type=float, default=30., help='Seconds between warm-start checkpoints (default: 30).')
     args = parser.parse_args()
+    annealing = {key: value for key, value in dict(initial_temperature=args.initial_temperature,
+        schedule=args.cooling_schedule, cooling_rate=args.cooling_rate, stagnation_trials=args.stagnation_trials,
+        calibrate=args.calibrate_temperature, violations=args.annealing_violations,
+        violation_penalty=args.violation_penalty).items() if value is not None}
     if args.restarts < 1 or args.attempts < 1:
         parser.error('--restarts and --attempts must be positive.')
     if args.max_runtime is not None and (not math.isfinite(args.max_runtime) or args.max_runtime < 0):
@@ -310,12 +322,13 @@ def main():
                                     resume=args.resume, max_runtime=60. if args.max_runtime is None else args.max_runtime,
                                     checkpoint_interval=args.checkpoint_interval, seed=args.seed, ship_policy=args.ship_policy,
                                     search_mode=args.search_mode, operators=args.lns_operators, workers=args.workers,
-                                    worker_seeds=args.worker_seeds, backend=args.backend, graph_cache=args.graph_cache)
+                                    worker_seeds=args.worker_seeds, backend=args.backend, graph_cache=args.graph_cache,
+                                    acceptance=args.acceptance, annealing=annealing or None)
         except (ValueError, RuntimeError, OSError) as exc:
             parser.exit(1, f'{exc}\n')
         return 130 if report['interrupted'] else 0
-    if args.workers is not None or args.worker_seeds is not None or args.backend is not None or args.graph_cache is not None:
-        parser.error('--workers, --worker-seeds, --backend and --graph-cache require warm-start or resume mode.')
+    if any(value is not None for value in (args.workers, args.worker_seeds, args.backend, args.graph_cache, args.acceptance)) or annealing:
+        parser.error('Worker, backend, cache and acceptance options require warm-start or resume mode.')
     start = time.perf_counter()
     problem = Problem.load(args.database)
     if args.validate:
