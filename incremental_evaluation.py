@@ -6,7 +6,7 @@ remain in route order. A changed visit can alter costs on unchanged ships.
 
 from collections import OrderedDict
 
-from wormhole_solver import evaluate, f32
+from wormhole_solver import evaluate, f32, sequential_sum
 
 
 class FleetEvaluator:
@@ -93,7 +93,7 @@ class FleetEvaluator:
             self._node_costs(visits, costs)
         arrivals = [t[2] for t in traces]
         origin_errors, path_errors = sum(t[3] for t in traces), sum(t[4] for t in traces)
-        variances = [sum(row) for row in costs]
+        variances = [sequential_sum(row) for row in costs]
         spread = f32(max(arrivals)-min(arrivals))
         fitness = [10000*max(variances), origin_errors, path_errors, f32(spread-f32(p.window))]
         return dict(fitness=fitness, feasible=origin_errors == path_errors == 0 and fitness[3] <= 0,

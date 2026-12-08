@@ -364,9 +364,16 @@ def step(search, poll):
             if fleet == search.report['paths']:
                 counters['unchanged'] += 1
                 continue
-            report = search.candidate_report(fleet)
             counters['evaluated'] += 1
             record['evaluated'] += 1
+            try:
+                report = search.candidate_report(fleet)
+            except ValueError:
+                # Bounds, encoding and jump-limit failures must not abort a
+                # trial or allow a truncated route to become the incumbent.
+                counters['path_rejected'] += 1
+                record['invalid_rejected'] += 1
+                continue
             individual = any(a < b for a, b in zip(report['ship_variances'], search.report['ship_variances']))
             if report['fitness'][1] or report['fitness'][2]:
                 counters['path_rejected'] += 1

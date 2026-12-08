@@ -1,7 +1,7 @@
 """Equal-time benchmark of adaptive LNS against the previous bottleneck search."""
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 import csv
 import importlib.metadata
 import json
@@ -48,7 +48,8 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
     baseline = warm.WarmSearch(problem, network, validator, initial, policy='bottleneck')
     fingerprints = dict(database_sha256=warm.digest(database), evaluator_sha256=warm.digest(SOURCE))
     source_files = ('lns.py', 'warm_start.py', 'wormhole_solver.py', 'routing.py',
-                    'bottlenecks.py', 'benchmark_lns.py')
+                    'bottlenecks.py', 'benchmark_lns.py', 'incremental_evaluation.py',
+                    'vector_beam.py', 'official_validation.py')
     metadata = dict(seeds=seeds, seconds=seconds, modes=modes, operators=selected_operators,
         initial_solution=str(Path(initial_solution).resolve()), initial_fitness=baseline.report['fitness'],
         setup_seconds=time.perf_counter()-started, python=platform.python_version(), platform=platform.platform(),
@@ -89,10 +90,18 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
                     while True:
                         poll()
                         before = search.state['chromosome']
+                        before_report = search.report
+                        before_stats = search.state.get('operator_stats', {})
                         search.step(poll)
                         if search.state['chromosome'] is not before:
                             elapsed = time.perf_counter()-start
-                            timeline.append(dict(seconds=elapsed, objective=search.report['fitness'][0]))
+                            operator = next((name for name, stat in search.state.get('operator_stats', {}).items()
+                                             if stat['accepted'] > before_stats[name]['accepted']), 'local')
+                            timeline.append(dict(seconds=elapsed, objective=search.report['fitness'][0],
+                                operator=operator,
+                                changed_routes=[i for i, (a, b) in enumerate(zip(before_report['paths'], search.report['paths'])) if a != b],
+                                changed_variances=[i for i, (a, b) in enumerate(zip(before_report['ship_variances'], search.report['ship_variances'])) if a != b],
+                                changed_arrivals=[i for i, (a, b) in enumerate(zip(before_report['arrivals'], search.report['arrivals'])) if a != b]))
                             warm.publish(directory, search.snapshot(elapsed), fingerprints)
                             if search.rank(search.report) < best_rank:
                                 best_rank = search.rank(search.report)
@@ -110,6 +119,10 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
                     timeline=timeline, solution_path=str((directory / 'solution.npy').resolve()),
                     operator_stats=search.state.get('operator_stats', {}),
                     ship_selections=search.state['ship_selections'])
+                visits = Counter(node for path in search.report['paths'] for node in path[:-1])
+                owners = Counter(node for path in search.report['paths'] for node in set(path[:-1]))
+                row['shared_nodes'] = sum(count > 1 for count in owners.values())
+                row['repeated_visits'] = sum(count-1 for count in visits.values())
                 warm.atomic_json(directory / 'ships.json', ship_metrics(problem, network, validator, search.state['chromosome']))
                 warm.atomic_json(directory / 'experiment.json', row)
                 runs.append(row)
@@ -141,13 +154,14 @@ def experiment(database, initial_solution, output, seeds, seconds, modes, operat
         summary[mode] = dict(mean=statistics.mean(scores), median=statistics.median(scores),
             best=min(scores), worst=max(scores), stdev=statistics.stdev(scores) if len(scores)>1 else 0.,
             diagnostics=dict(aggregate), operators={name: dict(stats) for name, stats in by_operator.items()})
-    if 'previous' in modes:
+    comparisons = [name for name in ('previous', 'lns') if name in modes]
+    for comparison in comparisons:
         for mode in modes:
-            if mode == 'previous':
+            if mode == comparison or (comparison == 'lns' and mode == 'previous'):
                 continue
             differences = [next(r['objective'] for r in runs if r['seed']==seed and r['mode']==mode)
-                -next(r['objective'] for r in runs if r['seed']==seed and r['mode']=='previous') for seed in seeds]
-            summary[f'{mode}_minus_previous'] = dict(differences=differences,
+                -next(r['objective'] for r in runs if r['seed']==seed and r['mode']==comparison) for seed in seeds]
+            summary[f'{mode}_minus_{comparison}'] = dict(differences=differences,
                 mean=statistics.mean(differences), wins=sum(d<0 for d in differences),
                 ties=sum(d==0 for d in differences), losses=sum(d>0 for d in differences),
                 exact_sign_p=paired_sign_pvalue(differences))

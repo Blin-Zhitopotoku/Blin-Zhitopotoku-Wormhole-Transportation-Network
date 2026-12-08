@@ -24,6 +24,18 @@ def f32(value):
     return struct.unpack('<f', struct.pack('<f', value))[0]
 
 
+def sequential_sum(values):
+    """ESA accumulates float64 costs in route order, without compensated sum.
+
+    Python 3.12+ changed sum(float), which can change shared/repeated-node
+    objectives by a few ulps when penalized costs have very different scales.
+    """
+    total = 0.
+    for value in values:
+        total += value
+    return total
+
+
 @dataclass
 class Problem:
     sources: array.array
@@ -172,7 +184,7 @@ class Network:
 
 
 def evaluate(problem, chromosome, network=None):
-    """Match the supplied UDP's float32 times, visit ordering and variance cap."""
+    """Match ESA's float32 times, visit ordering and capped visit multiplier."""
     network = network or Network(problem)
     paths = problem.decode(chromosome)
     visits, edge_paths, arrivals = {}, [], []
@@ -200,7 +212,7 @@ def evaluate(problem, chromosome, network=None):
         for rank, (_, ship, jump, edge) in enumerate(sorted(node_visits, key=lambda v: v[0])):
             if edge is not None:
                 penalties[ship, jump] = 10. ** min(rank, 10)
-    costs = [sum(f32(problem.variances[edge] * penalties[ship, jump])
+    costs = [sequential_sum(f32(problem.variances[edge] * penalties[ship, jump])
                  for jump, edge in enumerate(edges)) for ship, edges in enumerate(edge_paths)]
     spread = f32(max(arrivals) - min(arrivals))
     fitness = [max(costs)*10000, origin_errors, path_errors, f32(spread-f32(problem.window))]
